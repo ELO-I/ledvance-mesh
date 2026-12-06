@@ -60,9 +60,9 @@ class FakeGateway:
         self.connected = False
 
     async def async_provision(self, address, allocate_address) -> ProvisioningResult:
-        unicast = allocate_address(4)
+        unicast = allocate_address(self.lamp.element_count)
         self.bearer.node_address = unicast  # the fake lamp takes the address it is given
-        return ProvisioningResult(DEVICE_KEY, 4, unicast)
+        return ProvisioningResult(DEVICE_KEY, self.lamp.element_count, unicast)
 
 
 @pytest.fixture(autouse=True)
@@ -77,7 +77,9 @@ def _environment(hass: HomeAssistant, enable_custom_integrations: None):
         yield
 
 
-def _entry(*, setup_version: int | None, legacy: bool = False) -> MockConfigEntry:
+def _entry(
+    *, setup_version: int | None = None, legacy: bool = False, with_lamp: bool = True
+) -> MockConfigEntry:
     lamp = {"address": MAC, "unicast": 0x0010, "element_count": 4, "device_key": DEVICE_KEY.hex()}
     if setup_version is not None:
         lamp["setup_version"] = setup_version
@@ -91,7 +93,9 @@ def _entry(*, setup_version: int | None, legacy: bool = False) -> MockConfigEntr
         minor_version=1 if legacy else 2,
         subentries_data=[
             ConfigSubentryData(data=lamp, subentry_type="light", title="Living room", unique_id=MAC)
-        ],
+        ]
+        if with_lamp
+        else [],
     )
 
 
@@ -226,3 +230,28 @@ async def test_unsupported_device_is_refused_and_reset(hass: HomeAssistant) -> N
     assert "unsupported device" in result["description_placeholders"]["error"]
     assert Opcode.CONFIG_NODE_RESET in [opcode for opcode, _ in lamp.received]
     assert len(entry.subentries) == 1
+
+
+async def test_dimmable_lamp_is_added_as_a_brightness_only_light(hass: HomeAssistant) -> None:
+    FakeGateway.lamp = FakeLamp.ledvance_dim()
+    entry = _entry(with_lamp=False)
+    lamp = await _setup(hass, entry)
+    flows = hass.config_entries.subentries
+    with patch(f"{FLOW}.bluetooth.async_discovered_service_info", return_value=_advertising(NEW)):
+        result = await flows.async_init((entry.entry_id, "light"), context={"source": "user"})
+        result = await flows.async_configure(result["flow_id"], {"address": NEW, "name": "Desk"})
+        result = await _finish_progress(hass, result)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    subentry = next(iter(entry.subentries.values()))
+    assert subentry.data["profile"] == "dimmable" and subentry.data["element_count"] == 1
+
+    state = hass.states.get("light.desk")
+    assert state.attributes["supported_color_modes"] == ["brightness"]
+    await hass.services.async_call(
+        "light", "turn_on", {"entity_id": "light.desk", "brightness": 128}, blocking=True
+    )
+    state = hass.states.get("light.desk")
+    assert lamp.on and lamp.lightness == 25
+    assert state.state == "on" and state.attributes["brightness"] == 128
+    assert state.attributes["color_mode"] == "brightness"

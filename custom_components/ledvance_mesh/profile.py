@@ -20,7 +20,7 @@ class LampProfile:
     """Characteristics of a kind of bulb."""
 
     key: str  # stored in the lamp subentry
-    model: str
+    model: str | None  # commercial model name, when known
     min_brightness: int
     max_brightness: int
     # White temperature range, in kelvin (CTL); None: no tunable white.
@@ -80,8 +80,27 @@ COLOR_PROFILE = LampProfile(
     heartbeat=(0, Model.LIGHTNESS_SERVER),
 )
 
+# Dimmable-only bulbs: Generic OnOff and Light Lightness on the primary element. Lightness range
+# 1 to 50 as on the colour bulb, read from a LEDVANCE SMART+ BT DIM (Light Lightness Range).
+DIMMABLE_PROFILE = LampProfile(
+    key="dimmable",
+    model=None,
+    min_brightness=1,
+    max_brightness=50,
+    kelvin_range=None,
+    supports_hs=False,
+    bindings=(
+        (0, Model.ONOFF_SERVER),
+        (0, Model.LIGHTNESS_SERVER),
+    ),
+    publications=((0, Model.LIGHTNESS_SERVER),),
+    heartbeat=(0, Model.LIGHTNESS_SERVER),
+)
+
 # Most capable first: a device gets the first profile it fully implements.
-PROFILES: dict[str, LampProfile] = {profile.key: profile for profile in (COLOR_PROFILE,)}
+PROFILES: dict[str, LampProfile] = {
+    profile.key: profile for profile in (COLOR_PROFILE, DIMMABLE_PROFILE)
+}
 
 # Profile of a lamp whose kind is unknown: added before profiles were stored, or composition not
 # readable while pairing. Earlier versions only supported colour bulbs.

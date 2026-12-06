@@ -1,4 +1,4 @@
-"""Stateful fake bulb node: behaves like a Sylvania SMART+ (native units)."""
+"""Stateful fake bulb node: behaves like a Sylvania / LEDVANCE SMART+ (native units)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,20 @@ def _composition() -> bytes:
     return data
 
 
+def _ledvance_dim_composition() -> bytes:
+    """Page 0 of the composition data, as read from a real LEDVANCE SMART+ BT DIM bulb.
+
+    A single element: Generic OnOff and Light Lightness (with their setup and helper models),
+    no colour or temperature. Vendor models were not logged.
+    """
+    models = [0x0000, 0x0002, 0x0003, 0x1000, 0x1002, 0x1004, 0x1006, 0x1007, 0x1300, 0x1301]
+    data = struct.pack("<HHHHH", 0x052E, 0x3333, 0x3233, 105, 0x0007)
+    data += struct.pack("<HBB", 0, len(models), 0) + struct.pack(f"<{len(models)}H", *models)
+    return data
+
+
 SYLVANIA_COMPOSITION = _composition()
+LEDVANCE_DIM_COMPOSITION = _ledvance_dim_composition()
 DEVICE_KEY = bytes(range(100, 116))
 CLIENT_ADDRESS = 0x0001
 
@@ -43,7 +56,15 @@ class FakeLamp:
         self.hue, self.saturation, self.temperature = 0, 0, 2700
         self.online = True
         self.composition = SYLVANIA_COMPOSITION
+        self.element_count = 4
         self.received: list[tuple[int, bytes]] = []
+
+    @classmethod
+    def ledvance_dim(cls, unicast: int = 0x0010) -> FakeLamp:
+        """A LEDVANCE SMART+ BT DIM: dimmable only, a single element."""
+        lamp = cls(unicast)
+        lamp.composition, lamp.element_count = LEDVANCE_DIM_COMPOSITION, 1
+        return lamp
 
     def bearer(self) -> FakeNodeBearer:
         return FakeNodeBearer(
@@ -65,6 +86,8 @@ class FakeLamp:
             return None
         self.received.append((opcode, params))
         lightness = self.lightness if self.on else 0  # when off, the bulb reports 0
+        if opcode == Opcode.LIGHTNESS_GET:
+            return Opcode.LIGHTNESS_STATUS, struct.pack("<H", lightness)
         if opcode == Opcode.LIGHTNESS_LAST_GET:
             return Opcode.LIGHTNESS_LAST_STATUS, struct.pack("<H", self.lightness)
         if opcode == Opcode.ONOFF_SET:
@@ -105,4 +128,11 @@ class FakeLamp:
         raise AssertionError(f"opcode not handled by the fake node: {opcode:#x}")
 
 
-__all__ = ["DEVICE_KEY", "KEYS", "SYLVANIA_COMPOSITION", "FakeLamp", "m"]
+__all__ = [
+    "DEVICE_KEY",
+    "KEYS",
+    "LEDVANCE_DIM_COMPOSITION",
+    "SYLVANIA_COMPOSITION",
+    "FakeLamp",
+    "m",
+]

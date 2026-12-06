@@ -6,6 +6,9 @@ The bulb keeps two sets of values, colour (hue, saturation) and white (temperatu
 say which one is shown. The active mode is inferred from what changes: a colour command only
 changes hue and saturation, a white command only the temperature. When off, the bulb reports a
 zero lightness.
+
+A lamp without colour nor tunable white only has on/off and lightness: it is read through Light
+Lightness, and its state has no colour fields.
 """
 
 from __future__ import annotations
@@ -119,6 +122,19 @@ class Lamp:
         async def ask(payload: bytes, response: Opcode) -> bytes:
             return await client.request(
                 self.unicast, payload, response, attempts=attempts, timeout=timeout
+            )
+
+        if not self.profile.supports_hs and self.profile.kelvin_range is None:
+            status = msg.LightnessStatus.parse(
+                await ask(msg.lightness_get(), Opcode.LIGHTNESS_STATUS)
+            )
+            lightness = status.value
+            if lightness == 0:
+                lightness = msg.parse_lightness_last(
+                    await ask(msg.lightness_last_get(), Opcode.LIGHTNESS_LAST_STATUS)
+                )
+            return LampState(
+                on=status.value > 0, brightness=self.profile.brightness_from_wire(lightness)
             )
 
         hsl = msg.HslStatus.parse(await ask(msg.hsl_get(), Opcode.HSL_STATUS))

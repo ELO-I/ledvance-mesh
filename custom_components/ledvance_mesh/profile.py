@@ -22,8 +22,10 @@ class LampProfile:
     model: str
     min_brightness: int
     max_brightness: int
-    min_kelvin: int
-    max_kelvin: int
+    # White temperature range, in kelvin (CTL); None: no tunable white.
+    kelvin_range: tuple[int, int] | None
+    # Hue and saturation (HSL).
+    supports_hs: bool
     # (element offset from the node address, model) to bind to the AppKey.
     bindings: tuple[tuple[int, Model], ...]
     # Models that publish their state on every change.
@@ -41,10 +43,6 @@ class LampProfile:
         brightness = round(wire / self.max_brightness * _HA_MAX_BRIGHTNESS)
         return max(1, min(_HA_MAX_BRIGHTNESS, brightness))
 
-    def clamp_kelvin(self, kelvin: int) -> int:
-        """Bring a white temperature back into the bulb range."""
-        return max(self.min_kelvin, min(self.max_kelvin, kelvin))
-
     def missing_models(self, composition: CompositionData) -> list[str]:
         """Models this profile needs that the device does not implement (empty: supported)."""
         return [
@@ -61,8 +59,8 @@ SYLVANIA_SMART_PLUS_COLOR = LampProfile(
     model="SMART+ Bluetooth Full Color A19",
     min_brightness=1,
     max_brightness=50,
-    min_kelvin=2700,
-    max_kelvin=6500,
+    kelvin_range=(2700, 6500),
+    supports_hs=True,
     bindings=(
         (0, Model.ONOFF_SERVER),
         (0, Model.LIGHTNESS_SERVER),

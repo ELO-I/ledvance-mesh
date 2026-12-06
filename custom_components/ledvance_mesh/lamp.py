@@ -44,13 +44,16 @@ class LampColorMode(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class LampState:
-    """State of a lamp, in Home Assistant units (brightness 1-255, hue °, saturation %)."""
+    """State of a lamp, in Home Assistant units (brightness 1-255, hue °, saturation %).
+
+    The colour fields are None for a lamp without colour or tunable white.
+    """
 
     on: bool
     brightness: int  # when off: the brightness it will come back to
-    color_mode: LampColorMode
-    hs_color: tuple[float, float]
-    color_temp_kelvin: int
+    color_mode: LampColorMode | None = None
+    hs_color: tuple[float, float] | None = None
+    color_temp_kelvin: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +152,7 @@ class Lamp:
         brightness = command.brightness if command.brightness is not None else current.brightness
         lightness = self.profile.brightness_to_wire(brightness)
 
-        if command.hs_color is not None:
+        if command.hs_color is not None and self.profile.supports_hs:
             hue = _clamp(round(command.hs_color[0]), 0, 360)
             saturation = _clamp(round(command.hs_color[1]), 0, 100)
             await self._ask(
@@ -165,8 +168,8 @@ class Lamp:
                 color_temp_kelvin=current.color_temp_kelvin,
             )
 
-        if command.color_temp_kelvin is not None:
-            kelvin = self.profile.clamp_kelvin(command.color_temp_kelvin)
+        if command.color_temp_kelvin is not None and self.profile.kelvin_range is not None:
+            kelvin = _clamp(command.color_temp_kelvin, *self.profile.kelvin_range)
             params = await self._ask(
                 client, msg.ctl_set(lightness, kelvin, tid, transition), Opcode.CTL_STATUS
             )

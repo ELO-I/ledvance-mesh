@@ -261,11 +261,13 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
 
     def _color_mode(self, subentry_id: str) -> LampColorMode:
         state = self.data.get(subentry_id)
-        return state.color_mode if state else self.store.color_mode(subentry_id)
+        if state is not None and state.color_mode is not None:
+            return state.color_mode
+        return self.store.color_mode(subentry_id)
 
     @callback
     def _publish(self, subentry_id: str, state: LampState | None) -> None:
-        if state is not None:
+        if state is not None and state.color_mode is not None:
             self.store.set_color_mode(subentry_id, state.color_mode)
         if self.data.get(subentry_id) != state:
             self.data = {**self.data, subentry_id: state}

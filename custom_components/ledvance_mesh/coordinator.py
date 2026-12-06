@@ -28,6 +28,7 @@ from .const import (
     CONF_ADDRESS,
     CONF_DEVICE_KEY,
     CONF_ELEMENT_COUNT,
+    CONF_PRODUCT,
     CONF_PROFILE,
     CONF_SETUP_VERSION,
     CONF_UNICAST,
@@ -101,10 +102,11 @@ class ProvisionedLamp:
     device_key: bytes
     setup_version: int
     profile: str
+    product: str | None
 
     def as_subentry_data(self) -> dict[str, str | int]:
         """Data to store in the config subentry."""
-        return {
+        data: dict[str, str | int] = {
             CONF_ADDRESS: self.address,
             CONF_UNICAST: self.unicast,
             CONF_ELEMENT_COUNT: self.element_count,
@@ -112,6 +114,9 @@ class ProvisionedLamp:
             CONF_SETUP_VERSION: self.setup_version,
             CONF_PROFILE: self.profile,
         }
+        if self.product is not None:
+            data[CONF_PRODUCT] = self.product
+        return data
 
 
 def lamp_from_subentry(data: Mapping[str, Any]) -> Lamp:
@@ -477,9 +482,9 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
         unicast, element_count = result.unicast_address, result.element_count
         self.gateway.register_node(unicast, address, result.device_key)
         await asyncio.sleep(_RESTART_DELAY)
-        profile = ASSUMED_PROFILE
+        profile, product = ASSUMED_PROFILE, None
         try:
-            profile = await self._async_identify(unicast)
+            profile, product = await self._async_identify(unicast)
         except UnsupportedDeviceError:
             await self._async_forget(unicast, element_count)
             raise
@@ -498,11 +503,11 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
                 err,
             )
         return ProvisionedLamp(
-            address, unicast, element_count, result.device_key, setup_version, profile.key
+            address, unicast, element_count, result.device_key, setup_version, profile.key, product
         )
 
-    async def _async_identify(self, unicast: int) -> LampProfile:
-        """Profile of a node, from its composition data."""
+    async def _async_identify(self, unicast: int) -> tuple[LampProfile, str]:
+        """Profile and "company:product" of a node, from its composition data."""
         client = await self.gateway.async_get_client()
         composition = await get_composition(client, unicast)
         profile = select_profile(composition)
@@ -512,7 +517,7 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
                 f"{composition.product_id:#06x}): missing "
                 f"{', '.join(closest_missing_models(composition))}"
             )
-        return profile
+        return profile, f"{composition.company_id:04x}:{composition.product_id:04x}"
 
     async def _async_forget(self, unicast: int, element_count: int) -> None:
         """Reset a lamp that will not be kept, so that it can be used elsewhere."""

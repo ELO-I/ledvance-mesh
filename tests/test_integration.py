@@ -18,6 +18,7 @@ from custom_components.ledvance_mesh.mesh.messages import Opcode
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import device_registry as dr
 from tests.fake_lamp import DEVICE_KEY, KEYS, FakeLamp
 
 FLOW = "custom_components.ledvance_mesh.config_flow"
@@ -245,6 +246,9 @@ async def test_dimmable_lamp_is_added_as_a_brightness_only_light(hass: HomeAssis
     await hass.async_block_till_done(wait_background_tasks=True)
     subentry = next(iter(entry.subentries.values()))
     assert subentry.data["profile"] == "dimmable" and subentry.data["element_count"] == 1
+    assert subentry.data["product"] == "052e:3333"
+    device = dr.async_get(hass).async_get_device_by_identifier((DOMAIN, NEW), entry.entry_id)
+    assert device.model is None and device.model_id == "052e:3333"
 
     state = hass.states.get("light.desk")
     assert state.attributes["supported_color_modes"] == ["brightness"]

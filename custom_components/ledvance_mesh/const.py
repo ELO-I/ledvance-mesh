@@ -22,6 +22,8 @@ CONF_DEVICE_KEY = "device_key"
 CONF_SETUP_VERSION = "setup_version"
 # Lamp profile key (see `profile.PROFILES`); absent for lamps added before profiles existed.
 CONF_PROFILE = "profile"
+# "company:product" identifiers from the lamp composition data (hex), when read.
+CONF_PRODUCT = "product"
 
 # Address plan: 0x0001 for Home Assistant, then lamps from 0x0010.
 LOCAL_ADDRESS = 0x0001

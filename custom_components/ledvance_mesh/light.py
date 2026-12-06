@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceIn
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_ADDRESS, DOMAIN
+from .const import CONF_ADDRESS, CONF_PRODUCT, DOMAIN
 from .coordinator import LedvanceMeshConfigEntry, LedvanceMeshCoordinator
 from .lamp import LampColorMode, LampCommand, LampState
 
@@ -70,6 +70,7 @@ class LedvanceMeshLight(CoordinatorEntity[LedvanceMeshCoordinator], LightEntity)
             name=subentry.title,
             manufacturer="Ledvance / Sylvania",
             model=profile.model,
+            model_id=subentry.data.get(CONF_PRODUCT),
         )
 
     @property

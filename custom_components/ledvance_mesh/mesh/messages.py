@@ -30,6 +30,7 @@ class Opcode(IntEnum):
     ONOFF_SET = 0x8202
     ONOFF_STATUS = 0x8204
 
+    LIGHTNESS_GET = 0x824B
     LIGHTNESS_SET = 0x824C
     LIGHTNESS_STATUS = 0x824E
     LIGHTNESS_LAST_GET = 0x8253
@@ -116,6 +117,11 @@ def lightness_set(lightness: int, tid: int, transition: float | None = None) -> 
     """Light Lightness Set (acknowledged)."""
     params = struct.pack("<HB", lightness, tid) + _transition_fields(transition)
     return _message(Opcode.LIGHTNESS_SET, params)
+
+
+def lightness_get() -> bytes:
+    """Light Lightness Get."""
+    return _message(Opcode.LIGHTNESS_GET)
 
 
 def lightness_last_get() -> bytes:

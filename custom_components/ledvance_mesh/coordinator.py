@@ -510,6 +510,7 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
         """Profile and "company:product" of a node, from its composition data."""
         client = await self.gateway.async_get_client()
         composition = await get_composition(client, unicast)
+        _LOGGER.debug("composition of %#06x: %s", unicast, composition)
         profile = select_profile(composition)
         if profile is None:
             raise UnsupportedDeviceError(

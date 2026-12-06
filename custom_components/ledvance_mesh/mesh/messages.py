@@ -313,6 +313,17 @@ class CompositionData:
         """True if element number `element` (0 = primary) implements `model_id`."""
         return element < len(self.elements) and model_id in self.elements[element]
 
+    def __str__(self) -> str:
+        """Identifiers and SIG models per element, in hex (for logs)."""
+        elements = "; ".join(
+            f"{index}: {', '.join(f'{model:04x}' for model in sorted(models))}"
+            for index, models in enumerate(self.elements)
+        )
+        return (
+            f"company {self.company_id:#06x}, product {self.product_id:#06x}, "
+            f"version {self.version_id:#06x}, elements [{elements}]"
+        )
+
     @classmethod
     def parse(cls, data: bytes) -> CompositionData:
         """Decode page 0 (without the page number)."""

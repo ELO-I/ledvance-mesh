@@ -195,6 +195,7 @@ async def test_add_and_re_pair_flows(hass: HomeAssistant) -> None:
     await hass.async_block_till_done(wait_background_tasks=True)
     added = next(s for s in entry.subentries.values() if s.title == "Office")
     assert added.data["unicast"] == 0x0010 and added.data["setup_version"] == 2
+    assert added.data["profile"] == "color"
 
     # Re-pairing: refused until the lamp is reset, then it keeps its entity.
     living_room = next(s for s in entry.subentries.values() if s.title == "Living room")

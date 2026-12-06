@@ -7,7 +7,11 @@ import pytest
 from custom_components.ledvance_mesh.lamp import Lamp, LampColorMode, LampCommand, LampState
 from custom_components.ledvance_mesh.mesh import CompositionData, messages as m
 from custom_components.ledvance_mesh.mesh.messages import Opcode
-from custom_components.ledvance_mesh.profile import SYLVANIA_SMART_PLUS_COLOR as PROFILE
+from custom_components.ledvance_mesh.profile import (
+    COLOR_PROFILE as PROFILE,
+    closest_missing_models,
+    select_profile,
+)
 from tests.fake_lamp import KEYS, SYLVANIA_COMPOSITION, FakeLamp
 
 WHITE = LampState(
@@ -132,9 +136,10 @@ def test_published_status_updates_the_state_and_reveals_the_mode(lamp: Lamp) -> 
     assert lamp.after_status(WHITE, Opcode.CONFIG_APPKEY_STATUS, b"\x00") is None
 
 
-def test_supported_models_are_checked_against_the_composition_data() -> None:
+def test_profile_is_chosen_from_the_composition_data() -> None:
     composition = CompositionData.parse(SYLVANIA_COMPOSITION)
     assert PROFILE.missing_models(composition) == []
+    assert select_profile(composition) is PROFILE
     white_only = CompositionData(0x052E, 2, 0, (composition.elements[0] - {0x1307}, frozenset()))
     assert PROFILE.missing_models(white_only) == [
         "HSL_SERVER (element 0)",
@@ -142,3 +147,6 @@ def test_supported_models_are_checked_against_the_composition_data() -> None:
         "HSL_HUE_SERVER (element 2)",
         "HSL_SATURATION_SERVER (element 3)",
     ]
+    # Nothing fits: the refusal names what the closest profile lacks.
+    assert select_profile(white_only) is None
+    assert closest_missing_models(white_only) == PROFILE.missing_models(white_only)

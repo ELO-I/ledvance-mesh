@@ -17,8 +17,9 @@ _HA_MAX_BRIGHTNESS = 255
 
 @dataclass(frozen=True, slots=True)
 class LampProfile:
-    """Characteristics of a bulb model."""
+    """Characteristics of a kind of bulb."""
 
+    key: str  # stored in the lamp subentry
     model: str
     min_brightness: int
     max_brightness: int
@@ -55,7 +56,8 @@ class LampProfile:
 # Ranges checked on the bulb: it reports a lightness range of 1 to 50 (Light Lightness Range).
 # For white it reports 1000-12000 K, but the output no longer changes below 2700 K (checked by
 # eye). The 6500 K upper bound is the usual value for this kind of bulb; it was not checked.
-SYLVANIA_SMART_PLUS_COLOR = LampProfile(
+COLOR_PROFILE = LampProfile(
+    key="color",
     model="SMART+ Bluetooth Full Color A19",
     min_brightness=1,
     max_brightness=50,
@@ -77,3 +79,20 @@ SYLVANIA_SMART_PLUS_COLOR = LampProfile(
     ),
     heartbeat=(0, Model.LIGHTNESS_SERVER),
 )
+
+# Most capable first: a device gets the first profile it fully implements.
+PROFILES: dict[str, LampProfile] = {profile.key: profile for profile in (COLOR_PROFILE,)}
+
+# Profile of a lamp whose kind is unknown: added before profiles were stored, or composition not
+# readable while pairing. Earlier versions only supported colour bulbs.
+ASSUMED_PROFILE = COLOR_PROFILE
+
+
+def select_profile(composition: CompositionData) -> LampProfile | None:
+    """First profile the device fully implements; None if there is none."""
+    return next((p for p in PROFILES.values() if not p.missing_models(composition)), None)
+
+
+def closest_missing_models(composition: CompositionData) -> list[str]:
+    """Models missing for the profile the device comes closest to (to explain a refusal)."""
+    return min((p.missing_models(composition) for p in PROFILES.values()), key=len)

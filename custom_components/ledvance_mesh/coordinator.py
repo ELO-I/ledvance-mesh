@@ -8,11 +8,12 @@ only happens when connecting to the network, when a lamp comes back, or on reque
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
 import time
+from typing import Any
 
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -27,6 +28,7 @@ from .const import (
     CONF_ADDRESS,
     CONF_DEVICE_KEY,
     CONF_ELEMENT_COUNT,
+    CONF_PROFILE,
     CONF_SETUP_VERSION,
     CONF_UNICAST,
     DOMAIN,
@@ -51,7 +53,13 @@ from .mesh import (
 from .mesh.client import REQUEST_ATTEMPTS, REQUEST_TIMEOUT
 from .mesh.messages import Opcode
 from .presence import Presence, PresenceTracker
-from .profile import SYLVANIA_SMART_PLUS_COLOR, LampProfile
+from .profile import (
+    ASSUMED_PROFILE,
+    PROFILES,
+    LampProfile,
+    closest_missing_models,
+    select_profile,
+)
 from .store import MeshStateStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,6 +100,7 @@ class ProvisionedLamp:
     element_count: int
     device_key: bytes
     setup_version: int
+    profile: str
 
     def as_subentry_data(self) -> dict[str, str | int]:
         """Data to store in the config subentry."""
@@ -101,7 +110,14 @@ class ProvisionedLamp:
             CONF_ELEMENT_COUNT: self.element_count,
             CONF_DEVICE_KEY: self.device_key.hex(),
             CONF_SETUP_VERSION: self.setup_version,
+            CONF_PROFILE: self.profile,
         }
+
+
+def lamp_from_subentry(data: Mapping[str, Any]) -> Lamp:
+    """Lamp described by its subentry data."""
+    profile = PROFILES.get(data.get(CONF_PROFILE, ASSUMED_PROFILE.key), ASSUMED_PROFILE)
+    return Lamp(data[CONF_UNICAST], data[CONF_ELEMENT_COUNT], profile)
 
 
 def lamp_signature(entry: ConfigEntry) -> dict[str, tuple[str, int]]:
@@ -163,7 +179,7 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
             if subentry.subentry_type != SUBENTRY_TYPE_LIGHT:
                 continue
             data = subentry.data
-            lamp = Lamp(data[CONF_UNICAST], data[CONF_ELEMENT_COUNT], SYLVANIA_SMART_PLUS_COLOR)
+            lamp = lamp_from_subentry(data)
             self.lamps[subentry_id] = lamp
             self._bluetooth_addresses[subentry_id] = data[CONF_ADDRESS]
             self._locks[subentry_id] = asyncio.Lock()
@@ -455,21 +471,22 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
         briefly unreachable), it is retried automatically later. An unsupported device is reset
         and UnsupportedDeviceError is raised.
         """
-        profile = SYLVANIA_SMART_PLUS_COLOR
         result = await self.gateway.async_provision(address, self.store.allocate_addresses)
         # The allocated address is now taken: it must survive a restart.
         await self.store.async_save()
-        lamp = Lamp(result.unicast_address, result.element_count, profile)
-        self.gateway.register_node(lamp.unicast, address, result.device_key)
+        unicast, element_count = result.unicast_address, result.element_count
+        self.gateway.register_node(unicast, address, result.device_key)
         await asyncio.sleep(_RESTART_DELAY)
+        profile = ASSUMED_PROFILE
         try:
-            await self._async_check_supported(lamp, profile)
+            profile = await self._async_identify(unicast)
         except UnsupportedDeviceError:
-            await self._async_forget(lamp)
+            await self._async_forget(unicast, element_count)
             raise
         except (GatewayError, MeshError) as err:
             # Composition not readable now: assume a supported lamp, configured later.
             _LOGGER.debug("composition of %s not read: %s", address, err)
+        lamp = Lamp(unicast, element_count, profile)
         setup_version = 0
         try:
             await self._async_configure_lamp(lamp)
@@ -481,26 +498,30 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
                 err,
             )
         return ProvisionedLamp(
-            address, lamp.unicast, lamp.element_count, result.device_key, setup_version
+            address, unicast, element_count, result.device_key, setup_version, profile.key
         )
 
-    async def _async_check_supported(self, lamp: Lamp, profile: LampProfile) -> None:
+    async def _async_identify(self, unicast: int) -> LampProfile:
+        """Profile of a node, from its composition data."""
         client = await self.gateway.async_get_client()
-        composition = await get_composition(client, lamp.unicast)
-        if missing := profile.missing_models(composition):
+        composition = await get_composition(client, unicast)
+        profile = select_profile(composition)
+        if profile is None:
             raise UnsupportedDeviceError(
                 f"unsupported device (company {composition.company_id:#06x}, product "
-                f"{composition.product_id:#06x}): missing {', '.join(missing)}"
+                f"{composition.product_id:#06x}): missing "
+                f"{', '.join(closest_missing_models(composition))}"
             )
+        return profile
 
-    async def _async_forget(self, lamp: Lamp) -> None:
+    async def _async_forget(self, unicast: int, element_count: int) -> None:
         """Reset a lamp that will not be kept, so that it can be used elsewhere."""
         try:
-            await reset_node(await self.gateway.async_get_client(), lamp.unicast)
+            await reset_node(await self.gateway.async_get_client(), unicast)
         except (GatewayError, MeshError) as err:
-            _LOGGER.warning("Lamp %#06x could not be reset (%s)", lamp.unicast, err)
+            _LOGGER.warning("Lamp %#06x could not be reset (%s)", unicast, err)
         finally:
-            self.gateway.unregister_node(lamp.unicast, lamp.element_count)
+            self.gateway.unregister_node(unicast, element_count)
 
     async def async_remove_lamp(self, subentry_id: str) -> None:
         """Reset a lamp removed from Home Assistant, so that it can be added again.

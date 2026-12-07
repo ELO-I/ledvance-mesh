@@ -60,3 +60,18 @@ def test_config_status_check() -> None:
     m.check_config_status(b"\x00\x00\x00\x00", "test")
     with pytest.raises(ConfigurationError, match="0x06"):
         m.check_config_status(b"\x06\x00\x00\x00", "test")
+
+
+# Light Lightness Get opcode, from Espressif's ESP-BLE-MESH (ESP-IDF v5.5.6, esp_ble_mesh_defs.h:
+# OP_LIGHT_LIGHTNESS_GET 0x824B). Not checked against the Mesh Model specification.
+def test_lightness_get() -> None:
+    assert m.lightness_get() == b"\x82\x4b"
+
+
+def test_composition_data_text_for_logs() -> None:
+    composition = m.CompositionData(
+        0x052E, 0x3333, 0x3233, (frozenset({0x1300, 0x0000, 0x1000}), frozenset({0x1306}))
+    )
+    assert str(composition) == (
+        "company 0x052e, product 0x3333, version 0x3233, elements [0: 0000, 1000, 1300; 1: 1306]"
+    )

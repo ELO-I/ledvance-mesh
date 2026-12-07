@@ -30,6 +30,7 @@ class Opcode(IntEnum):
     ONOFF_SET = 0x8202
     ONOFF_STATUS = 0x8204
 
+    LIGHTNESS_GET = 0x824B
     LIGHTNESS_SET = 0x824C
     LIGHTNESS_STATUS = 0x824E
     LIGHTNESS_LAST_GET = 0x8253
@@ -116,6 +117,11 @@ def lightness_set(lightness: int, tid: int, transition: float | None = None) -> 
     """Light Lightness Set (acknowledged)."""
     params = struct.pack("<HB", lightness, tid) + _transition_fields(transition)
     return _message(Opcode.LIGHTNESS_SET, params)
+
+
+def lightness_get() -> bytes:
+    """Light Lightness Get."""
+    return _message(Opcode.LIGHTNESS_GET)
 
 
 def lightness_last_get() -> bytes:
@@ -306,6 +312,17 @@ class CompositionData:
     def has_model(self, element: int, model_id: int) -> bool:
         """True if element number `element` (0 = primary) implements `model_id`."""
         return element < len(self.elements) and model_id in self.elements[element]
+
+    def __str__(self) -> str:
+        """Identifiers and SIG models per element, in hex (for logs)."""
+        elements = "; ".join(
+            f"{index}: {', '.join(f'{model:04x}' for model in sorted(models))}"
+            for index, models in enumerate(self.elements)
+        )
+        return (
+            f"company {self.company_id:#06x}, product {self.product_id:#06x}, "
+            f"version {self.version_id:#06x}, elements [{elements}]"
+        )
 
     @classmethod
     def parse(cls, data: bytes) -> CompositionData:

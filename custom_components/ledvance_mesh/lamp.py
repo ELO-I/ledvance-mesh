@@ -6,6 +6,9 @@ The bulb keeps two sets of values, colour (hue, saturation) and white (temperatu
 say which one is shown. The active mode is inferred from what changes: a colour command only
 changes hue and saturation, a white command only the temperature. When off, the bulb reports a
 zero lightness.
+
+A lamp without colour nor tunable white only has on/off and lightness: it is read through Light
+Lightness, and its state has no colour fields.
 """
 
 from __future__ import annotations
@@ -44,13 +47,16 @@ class LampColorMode(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class LampState:
-    """State of a lamp, in Home Assistant units (brightness 1-255, hue °, saturation %)."""
+    """State of a lamp, in Home Assistant units (brightness 1-255, hue °, saturation %).
+
+    The colour fields are None for a lamp without colour or tunable white.
+    """
 
     on: bool
     brightness: int  # when off: the brightness it will come back to
-    color_mode: LampColorMode
-    hs_color: tuple[float, float]
-    color_temp_kelvin: int
+    color_mode: LampColorMode | None = None
+    hs_color: tuple[float, float] | None = None
+    color_temp_kelvin: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +124,19 @@ class Lamp:
                 self.unicast, payload, response, attempts=attempts, timeout=timeout
             )
 
+        if not self.profile.supports_hs and self.profile.kelvin_range is None:
+            status = msg.LightnessStatus.parse(
+                await ask(msg.lightness_get(), Opcode.LIGHTNESS_STATUS)
+            )
+            lightness = status.value
+            if lightness == 0:
+                lightness = msg.parse_lightness_last(
+                    await ask(msg.lightness_last_get(), Opcode.LIGHTNESS_LAST_STATUS)
+                )
+            return LampState(
+                on=status.value > 0, brightness=self.profile.brightness_from_wire(lightness)
+            )
+
         hsl = msg.HslStatus.parse(await ask(msg.hsl_get(), Opcode.HSL_STATUS))
         ctl = msg.CtlStatus.parse(await ask(msg.ctl_get(), Opcode.CTL_STATUS))
         lightness = hsl.lightness
@@ -149,7 +168,7 @@ class Lamp:
         brightness = command.brightness if command.brightness is not None else current.brightness
         lightness = self.profile.brightness_to_wire(brightness)
 
-        if command.hs_color is not None:
+        if command.hs_color is not None and self.profile.supports_hs:
             hue = _clamp(round(command.hs_color[0]), 0, 360)
             saturation = _clamp(round(command.hs_color[1]), 0, 100)
             await self._ask(
@@ -165,8 +184,8 @@ class Lamp:
                 color_temp_kelvin=current.color_temp_kelvin,
             )
 
-        if command.color_temp_kelvin is not None:
-            kelvin = self.profile.clamp_kelvin(command.color_temp_kelvin)
+        if command.color_temp_kelvin is not None and self.profile.kelvin_range is not None:
+            kelvin = _clamp(command.color_temp_kelvin, *self.profile.kelvin_range)
             params = await self._ask(
                 client, msg.ctl_set(lightness, kelvin, tid, transition), Opcode.CTL_STATUS
             )

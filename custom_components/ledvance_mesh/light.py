@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceIn
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_ADDRESS, DOMAIN
+from .const import CONF_ADDRESS, CONF_PRODUCT, DOMAIN
 from .coordinator import LedvanceMeshConfigEntry, LedvanceMeshCoordinator
 from .lamp import LampColorMode, LampCommand, LampState
 
@@ -43,11 +43,10 @@ async def async_setup_entry(
 
 
 class LedvanceMeshLight(CoordinatorEntity[LedvanceMeshCoordinator], LightEntity):
-    """A colour and tunable white lamp."""
+    """A lamp with the colour modes its profile supports, or brightness only."""
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_supported_color_modes = {ColorMode.HS, ColorMode.COLOR_TEMP}
     _attr_supported_features = LightEntityFeature.TRANSITION
 
     def __init__(self, coordinator: LedvanceMeshCoordinator, subentry: ConfigSubentry) -> None:
@@ -56,14 +55,22 @@ class LedvanceMeshLight(CoordinatorEntity[LedvanceMeshCoordinator], LightEntity)
         profile = coordinator.lamps[subentry.subentry_id].profile
         address = subentry.data[CONF_ADDRESS]
         self._attr_unique_id = subentry.subentry_id
-        self._attr_min_color_temp_kelvin = profile.min_kelvin
-        self._attr_max_color_temp_kelvin = profile.max_kelvin
+        color_modes: set[ColorMode] = set()
+        if profile.supports_hs:
+            color_modes.add(ColorMode.HS)
+        if profile.kelvin_range is not None:
+            color_modes.add(ColorMode.COLOR_TEMP)
+            self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = (
+                profile.kelvin_range
+            )
+        self._attr_supported_color_modes = color_modes or {ColorMode.BRIGHTNESS}
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, address)},
             connections={(CONNECTION_BLUETOOTH, address)},
             name=subentry.title,
             manufacturer="Ledvance / Sylvania",
             model=profile.model,
+            model_id=subentry.data.get(CONF_PRODUCT),
         )
 
     @property
@@ -87,8 +94,11 @@ class LedvanceMeshLight(CoordinatorEntity[LedvanceMeshCoordinator], LightEntity)
 
     @property
     def color_mode(self) -> ColorMode | None:
-        """Active mode: colour or white."""
-        return _COLOR_MODES[self._state.color_mode] if self._state else None
+        """Active mode: colour or white; brightness when the state has no colour mode."""
+        if not self._state:
+            return None
+        mode = self._state.color_mode
+        return ColorMode.BRIGHTNESS if mode is None else _COLOR_MODES[mode]
 
     @property
     def hs_color(self) -> tuple[float, float] | None:

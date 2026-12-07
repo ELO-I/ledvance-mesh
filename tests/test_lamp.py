@@ -7,8 +7,13 @@ import pytest
 from custom_components.ledvance_mesh.lamp import Lamp, LampColorMode, LampCommand, LampState
 from custom_components.ledvance_mesh.mesh import CompositionData, messages as m
 from custom_components.ledvance_mesh.mesh.messages import Opcode
-from custom_components.ledvance_mesh.profile import SYLVANIA_SMART_PLUS_COLOR as PROFILE
-from tests.fake_lamp import KEYS, SYLVANIA_COMPOSITION, FakeLamp
+from custom_components.ledvance_mesh.profile import (
+    COLOR_PROFILE as PROFILE,
+    DIMMABLE_PROFILE as DIMMABLE,
+    closest_missing_models,
+    select_profile,
+)
+from tests.fake_lamp import KEYS, LEDVANCE_DIM_COMPOSITION, SYLVANIA_COMPOSITION, FakeLamp
 
 WHITE = LampState(
     on=True, brightness=255, color_mode=LampColorMode.COLOR_TEMP, hs_color=(0.0, 0.0),
@@ -24,6 +29,34 @@ def node() -> FakeLamp:
 @pytest.fixture
 def lamp(node: FakeLamp) -> Lamp:
     return Lamp(node.unicast, 4, PROFILE)
+
+
+@pytest.fixture
+def dim_node() -> FakeLamp:
+    return FakeLamp.ledvance_dim()
+
+
+@pytest.fixture
+def dim_lamp(dim_node: FakeLamp) -> Lamp:
+    return Lamp(dim_node.unicast, 1, DIMMABLE)
+
+
+def _bindings(node: FakeLamp) -> set[tuple[int, int]]:
+    """(element address, model) of the Config Model App Bind messages the node received."""
+    return {
+        struct.unpack("<HxxH", params)
+        for opcode, params in node.received
+        if opcode == Opcode.CONFIG_MODEL_APP_BIND
+    }
+
+
+def _publications(node: FakeLamp) -> dict[int, tuple[int, int]]:
+    """Model -> (publish address, period) of the Config Model Publication Set messages."""
+    return {
+        struct.unpack("<H", p[9:11])[0]: (struct.unpack("<H", p[2:4])[0], p[7])
+        for opcode, p in node.received
+        if opcode == Opcode.CONFIG_MODEL_PUBLICATION_SET
+    }
 
 
 async def test_read_translates_native_units(node: FakeLamp, lamp: Lamp) -> None:
@@ -89,16 +122,11 @@ async def test_configure_binds_every_model_and_sets_up_publication(
     node: FakeLamp, lamp: Lamp
 ) -> None:
     await lamp.configure(node.client(), KEYS, publish_address=0xC000, heartbeat=60)
-    binds = [params for opcode, params in node.received if opcode == Opcode.CONFIG_MODEL_APP_BIND]
     assert node.received[0][0] == Opcode.CONFIG_APPKEY_ADD
-    assert {int.from_bytes(p[:2], "little") for p in binds} == {node.unicast + i for i in range(4)}
-    publications = {
-        struct.unpack("<H", p[9:11])[0]: (struct.unpack("<H", p[2:4])[0], p[7])
-        for opcode, p in node.received
-        if opcode == Opcode.CONFIG_MODEL_PUBLICATION_SET
-    }
+    elements = {element for element, _ in _bindings(node)}
+    assert elements == {node.unicast + i for i in range(4)}
     # All publish to the group; only the lightness model also publishes every 60 s.
-    assert publications == {
+    assert _publications(node) == {
         m.Model.LIGHTNESS_SERVER: (0xC000, m.encode_transition_time(60)),
         m.Model.CTL_SERVER: (0xC000, 0),
         m.Model.HSL_SERVER: (0xC000, 0),
@@ -132,9 +160,10 @@ def test_published_status_updates_the_state_and_reveals_the_mode(lamp: Lamp) -> 
     assert lamp.after_status(WHITE, Opcode.CONFIG_APPKEY_STATUS, b"\x00") is None
 
 
-def test_supported_models_are_checked_against_the_composition_data() -> None:
+def test_profile_is_chosen_from_the_composition_data() -> None:
     composition = CompositionData.parse(SYLVANIA_COMPOSITION)
     assert PROFILE.missing_models(composition) == []
+    assert select_profile(composition) is PROFILE
     white_only = CompositionData(0x052E, 2, 0, (composition.elements[0] - {0x1307}, frozenset()))
     assert PROFILE.missing_models(white_only) == [
         "HSL_SERVER (element 0)",
@@ -142,3 +171,42 @@ def test_supported_models_are_checked_against_the_composition_data() -> None:
         "HSL_HUE_SERVER (element 2)",
         "HSL_SATURATION_SERVER (element 3)",
     ]
+    # Without colour, the lamp is still dimmable.
+    assert select_profile(white_only) is DIMMABLE
+    assert select_profile(CompositionData.parse(LEDVANCE_DIM_COMPOSITION)) is DIMMABLE
+    # OnOff only: nothing fits; the refusal names what the closest profile lacks.
+    onoff_only = CompositionData(0x052E, 3, 0, (frozenset({0x1000}),))
+    assert select_profile(onoff_only) is None
+    assert closest_missing_models(onoff_only) == ["LIGHTNESS_SERVER (element 0)"]
+
+
+async def test_dimmable_configure_binds_and_publishes_lightness_only(
+    dim_node: FakeLamp, dim_lamp: Lamp
+) -> None:
+    await dim_lamp.configure(dim_node.client(), KEYS, publish_address=0xC000, heartbeat=60)
+    unicast = dim_node.unicast
+    assert _bindings(dim_node) == {
+        (unicast, m.Model.ONOFF_SERVER),
+        (unicast, m.Model.LIGHTNESS_SERVER),
+    }
+    assert _publications(dim_node) == {
+        m.Model.LIGHTNESS_SERVER: (0xC000, m.encode_transition_time(60)),
+    }
+
+
+async def test_dimmable_lamp_uses_lightness_only(dim_node: FakeLamp, dim_lamp: Lamp) -> None:
+    client = dim_node.client()
+    dim_node.on, dim_node.lightness = False, 25
+    state = await dim_lamp.read(client, LampColorMode.COLOR_TEMP)
+    assert state == LampState(on=False, brightness=128)  # no colour fields
+    # Colour or temperature requests (never sent by Home Assistant) do not reach the bulb.
+    state = await dim_lamp.apply(
+        client, LampCommand(hs_color=(30.0, 90.0), color_temp_kelvin=3000, brightness=255), state
+    )
+    assert dim_node.on and dim_node.lightness == 50 and state.brightness == 255
+    state = await dim_lamp.apply(client, LampCommand(brightness=1), state)
+    assert dim_node.lightness == 1  # never below the bulb minimum
+    state = await dim_lamp.apply(client, LampCommand(on=False), state)
+    assert dim_node.on is False and state.on is False
+    sent = {opcode for opcode, _ in dim_node.received}
+    assert not sent & {Opcode.HSL_GET, Opcode.HSL_SET, Opcode.CTL_GET, Opcode.CTL_SET}

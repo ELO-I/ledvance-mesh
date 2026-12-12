@@ -40,6 +40,7 @@ class LampColorMode(StrEnum):
 
     COLOR_TEMP = "color_temp"
     HS = "hs"
+    BRIGHTNESS = "brightness"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,21 @@ class Lamp:
                 self.unicast, payload, response, attempts=attempts, timeout=timeout
             )
 
+        if self.profile.brightness_only:
+            lightness = msg.LightnessStatus.parse(
+                await ask(msg.lightness_get(), Opcode.LIGHTNESS_STATUS)
+            ).value
+            last = lightness or msg.parse_lightness_last(
+                await ask(msg.lightness_last_get(), Opcode.LIGHTNESS_LAST_STATUS)
+            )
+            return LampState(
+                on=lightness > 0,
+                brightness=self.profile.brightness_from_wire(last),
+                color_mode=LampColorMode.BRIGHTNESS,
+                hs_color=(0.0, 0.0),
+                color_temp_kelvin=2700,
+            )
+
         hsl = msg.HslStatus.parse(await ask(msg.hsl_get(), Opcode.HSL_STATUS))
         ctl = msg.CtlStatus.parse(await ask(msg.ctl_get(), Opcode.CTL_STATUS))
         lightness = hsl.lightness
@@ -139,6 +155,11 @@ class Lamp:
         """Run `command` and return the resulting state, once any transition is over."""
         tid = client.next_tid()
         transition = command.transition
+
+        if self.profile.brightness_only and (
+            command.hs_color is not None or command.color_temp_kelvin is not None
+        ):
+            raise ValueError("This lamp does not support colour or colour temperature")
 
         if not command.on:
             params = await self._ask(

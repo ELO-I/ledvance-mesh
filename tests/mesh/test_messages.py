@@ -49,6 +49,15 @@ def test_truncated_status_raises() -> None:
         m.HslStatus.parse(b"\x01\x02")
 
 
+def test_lightness_range_status() -> None:
+    assert m.lightness_get() == b"\x82\x4b"
+    assert m.lightness_range_get() == b"\x82\x57"
+    assert m.parse_lightness_range(b"\x00\x01\x00\x32\x00") == (1, 50)
+    for data in (b"", b"\x01\x01\x00\x32\x00", b"\x00\x00\x00\x32\x00", b"\x00\x32\x00\x01\x00"):
+        with pytest.raises(MeshError):
+            m.parse_lightness_range(data)
+
+
 def test_configuration_messages() -> None:
     key = bytes(range(16))
     assert m.config_appkey_add(0, 0, key) == b"\x00\x00\x00\x00" + key

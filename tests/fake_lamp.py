@@ -29,6 +29,9 @@ def _composition() -> bytes:
 
 
 SYLVANIA_COMPOSITION = _composition()
+WHITE_COMPOSITION = struct.pack("<HHHHH", 0x052E, 0x3333, 0, 105, 7) + struct.pack(
+    "<HBBHH", 0, 2, 0, m.Model.ONOFF_SERVER, m.Model.LIGHTNESS_SERVER
+)
 DEVICE_KEY = bytes(range(100, 116))
 CLIENT_ADDRESS = 0x0001
 
@@ -43,6 +46,8 @@ class FakeLamp:
         self.hue, self.saturation, self.temperature = 0, 0, 2700
         self.online = True
         self.composition = SYLVANIA_COMPOSITION
+        self.lightness_range = (1, 50)
+        self.lightness_limit: int | None = None
         self.received: list[tuple[int, bytes]] = []
 
     def bearer(self) -> FakeNodeBearer:
@@ -65,6 +70,10 @@ class FakeLamp:
             return None
         self.received.append((opcode, params))
         lightness = self.lightness if self.on else 0  # when off, the bulb reports 0
+        if opcode == Opcode.LIGHTNESS_GET:
+            return Opcode.LIGHTNESS_STATUS, struct.pack("<H", lightness)
+        if opcode == Opcode.LIGHTNESS_RANGE_GET:
+            return Opcode.LIGHTNESS_RANGE_STATUS, struct.pack("<BHH", 0, *self.lightness_range)
         if opcode == Opcode.LIGHTNESS_LAST_GET:
             return Opcode.LIGHTNESS_LAST_STATUS, struct.pack("<H", self.lightness)
         if opcode == Opcode.ONOFF_SET:
@@ -72,7 +81,10 @@ class FakeLamp:
             return Opcode.ONOFF_STATUS, bytes([int(self.on)])
         if opcode == Opcode.LIGHTNESS_SET:
             (lightness,) = struct.unpack("<H", params[:2])
-            self.lightness, self.on = max(1, min(50, lightness)), True
+            minimum, maximum = self.lightness_range
+            if self.lightness_limit is not None:
+                maximum = min(maximum, self.lightness_limit)
+            self.lightness, self.on = max(minimum, min(maximum, lightness)), True
             return Opcode.LIGHTNESS_STATUS, struct.pack("<H", self.lightness)
         if opcode == Opcode.CTL_GET:
             return Opcode.CTL_STATUS, struct.pack("<HH", lightness, self.temperature)

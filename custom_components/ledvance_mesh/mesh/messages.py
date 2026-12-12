@@ -30,10 +30,13 @@ class Opcode(IntEnum):
     ONOFF_SET = 0x8202
     ONOFF_STATUS = 0x8204
 
+    LIGHTNESS_GET = 0x824B
     LIGHTNESS_SET = 0x824C
     LIGHTNESS_STATUS = 0x824E
     LIGHTNESS_LAST_GET = 0x8253
     LIGHTNESS_LAST_STATUS = 0x8254
+    LIGHTNESS_RANGE_GET = 0x8257
+    LIGHTNESS_RANGE_STATUS = 0x8258
 
     CTL_GET = 0x825D
     CTL_SET = 0x825E
@@ -112,6 +115,11 @@ def onoff_set(on: bool, tid: int, transition: float | None = None) -> bytes:
     return _message(Opcode.ONOFF_SET, bytes([int(on), tid]) + _transition_fields(transition))
 
 
+def lightness_get() -> bytes:
+    """Light Lightness Get."""
+    return _message(Opcode.LIGHTNESS_GET)
+
+
 def lightness_set(lightness: int, tid: int, transition: float | None = None) -> bytes:
     """Light Lightness Set (acknowledged)."""
     params = struct.pack("<HB", lightness, tid) + _transition_fields(transition)
@@ -121,6 +129,11 @@ def lightness_set(lightness: int, tid: int, transition: float | None = None) -> 
 def lightness_last_get() -> bytes:
     """Light Lightness Last Get: last non-zero lightness (useful while the light is off)."""
     return _message(Opcode.LIGHTNESS_LAST_GET)
+
+
+def lightness_range_get() -> bytes:
+    """Light Lightness Range Get."""
+    return _message(Opcode.LIGHTNESS_RANGE_GET)
 
 
 def ctl_get() -> bytes:
@@ -195,6 +208,15 @@ def parse_lightness_last(params: bytes) -> int:
     """Decode a Light Lightness Last Status."""
     _require(params, 2, "Lightness Last Status")
     return int.from_bytes(params[0:2], "little")
+
+
+def parse_lightness_range(params: bytes) -> tuple[int, int]:
+    """Decode and validate a Light Lightness Range Status."""
+    _require(params, 5, "Lightness Range Status")
+    status, minimum, maximum = struct.unpack("<BHH", params[:5])
+    if status != 0 or minimum == 0 or maximum < minimum:
+        raise MeshError(f"invalid Lightness Range Status: {params.hex()}")
+    return minimum, maximum
 
 
 @dataclass(frozen=True, slots=True)

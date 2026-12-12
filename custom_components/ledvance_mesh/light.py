@@ -23,7 +23,11 @@ from .const import CONF_ADDRESS, DOMAIN
 from .coordinator import LedvanceMeshConfigEntry, LedvanceMeshCoordinator
 from .lamp import LampColorMode, LampCommand, LampState
 
-_COLOR_MODES = {LampColorMode.HS: ColorMode.HS, LampColorMode.COLOR_TEMP: ColorMode.COLOR_TEMP}
+_COLOR_MODES = {
+    LampColorMode.HS: ColorMode.HS,
+    LampColorMode.COLOR_TEMP: ColorMode.COLOR_TEMP,
+    LampColorMode.BRIGHTNESS: ColorMode.BRIGHTNESS,
+}
 
 PARALLEL_UPDATES = 1
 
@@ -43,7 +47,7 @@ async def async_setup_entry(
 
 
 class LedvanceMeshLight(CoordinatorEntity[LedvanceMeshCoordinator], LightEntity):
-    """A colour and tunable white lamp."""
+    """A colour or dimmable white lamp."""
 
     _attr_has_entity_name = True
     _attr_name = None
@@ -56,8 +60,11 @@ class LedvanceMeshLight(CoordinatorEntity[LedvanceMeshCoordinator], LightEntity)
         profile = coordinator.lamps[subentry.subentry_id].profile
         address = subentry.data[CONF_ADDRESS]
         self._attr_unique_id = subentry.subentry_id
-        self._attr_min_color_temp_kelvin = profile.min_kelvin
-        self._attr_max_color_temp_kelvin = profile.max_kelvin
+        if profile.brightness_only:
+            self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+        else:
+            self._attr_min_color_temp_kelvin = profile.min_kelvin
+            self._attr_max_color_temp_kelvin = profile.max_kelvin
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, address)},
             connections={(CONNECTION_BLUETOOTH, address)},
@@ -93,12 +100,16 @@ class LedvanceMeshLight(CoordinatorEntity[LedvanceMeshCoordinator], LightEntity)
     @property
     def hs_color(self) -> tuple[float, float] | None:
         """Hue (°) and saturation (%)."""
-        return self._state.hs_color if self._state else None
+        if self._state and self._state.color_mode != LampColorMode.BRIGHTNESS:
+            return self._state.hs_color
+        return None
 
     @property
     def color_temp_kelvin(self) -> int | None:
         """White temperature, in kelvin."""
-        return self._state.color_temp_kelvin if self._state else None
+        if self._state and self._state.color_mode != LampColorMode.BRIGHTNESS:
+            return self._state.color_temp_kelvin
+        return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the lamp on, with the requested settings."""

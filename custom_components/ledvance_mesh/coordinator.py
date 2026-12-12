@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
 import time
@@ -27,6 +27,9 @@ from .const import (
     CONF_ADDRESS,
     CONF_DEVICE_KEY,
     CONF_ELEMENT_COUNT,
+    CONF_MAX_BRIGHTNESS,
+    CONF_MIN_BRIGHTNESS,
+    CONF_PROFILE,
     CONF_SETUP_VERSION,
     CONF_UNICAST,
     DOMAIN,
@@ -46,12 +49,18 @@ from .mesh import (
     MeshTimeoutError,
     SecureNetworkBeacon,
     get_composition,
+    messages as msg,
     reset_node,
 )
 from .mesh.client import REQUEST_ATTEMPTS, REQUEST_TIMEOUT
 from .mesh.messages import Opcode
 from .presence import Presence, PresenceTracker
-from .profile import SYLVANIA_SMART_PLUS_COLOR, LampProfile
+from .profile import (
+    LEDVANCE_SMART_PLUS_WHITE,
+    SYLVANIA_SMART_PLUS_COLOR,
+    LampProfile,
+    profile_for_composition,
+)
 from .store import MeshStateStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,6 +84,7 @@ _RESTART_OPCODES = frozenset({Opcode.CTL_STATUS, Opcode.HSL_STATUS})
 _COMMAND_QUIET = 3.0
 # A burst of statuses gives a single event.
 _RESTART_DEBOUNCE = 5.0
+_WHITE_PROFILE = "ledvance_filament_white"
 
 type LedvanceMeshConfigEntry = ConfigEntry[LedvanceMeshCoordinator]
 
@@ -92,16 +102,26 @@ class ProvisionedLamp:
     element_count: int
     device_key: bytes
     setup_version: int
+    profile: LampProfile = SYLVANIA_SMART_PLUS_COLOR
 
     def as_subentry_data(self) -> dict[str, str | int]:
         """Data to store in the config subentry."""
-        return {
+        data: dict[str, str | int] = {
             CONF_ADDRESS: self.address,
             CONF_UNICAST: self.unicast,
             CONF_ELEMENT_COUNT: self.element_count,
             CONF_DEVICE_KEY: self.device_key.hex(),
             CONF_SETUP_VERSION: self.setup_version,
         }
+        if self.profile.brightness_only:
+            data.update(
+                {
+                    CONF_PROFILE: _WHITE_PROFILE,
+                    CONF_MIN_BRIGHTNESS: self.profile.min_brightness,
+                    CONF_MAX_BRIGHTNESS: self.profile.max_brightness,
+                }
+            )
+        return data
 
 
 def lamp_signature(entry: ConfigEntry) -> dict[str, tuple[str, int]]:
@@ -163,7 +183,16 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
             if subentry.subentry_type != SUBENTRY_TYPE_LIGHT:
                 continue
             data = subentry.data
-            lamp = Lamp(data[CONF_UNICAST], data[CONF_ELEMENT_COUNT], SYLVANIA_SMART_PLUS_COLOR)
+            profile = SYLVANIA_SMART_PLUS_COLOR
+            if CONF_PROFILE in data:
+                if data[CONF_PROFILE] != _WHITE_PROFILE:
+                    raise ValueError(f"Unknown lamp profile: {data[CONF_PROFILE]}")
+                profile = replace(
+                    LEDVANCE_SMART_PLUS_WHITE,
+                    min_brightness=data[CONF_MIN_BRIGHTNESS],
+                    max_brightness=data[CONF_MAX_BRIGHTNESS],
+                )
+            lamp = Lamp(data[CONF_UNICAST], data[CONF_ELEMENT_COUNT], profile)
             self.lamps[subentry_id] = lamp
             self._bluetooth_addresses[subentry_id] = data[CONF_ADDRESS]
             self._locks[subentry_id] = asyncio.Lock()
@@ -248,7 +277,7 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
                 finally:
                     # The lamp publishes its new state right after: this is not a restart.
                     self._last_command[subentry_id] = time.monotonic()
-        except (GatewayError, MeshError) as err:
+        except (GatewayError, MeshError, ValueError) as err:
             if isinstance(err, MeshTimeoutError):
                 self._publish(subentry_id, None)  # it answered none of the attempts
             raise HomeAssistantError(
@@ -461,7 +490,8 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
         self.gateway.register_node(lamp.unicast, address, result.device_key)
         await asyncio.sleep(_RESTART_DELAY)
         try:
-            await self._async_check_supported(lamp, profile)
+            profile = await self._async_check_supported(lamp)
+            lamp.profile = profile
         except UnsupportedDeviceError:
             await self._async_forget(lamp)
             raise
@@ -471,25 +501,37 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
         setup_version = 0
         try:
             await self._async_configure_lamp(lamp)
+            if profile.brightness_only:
+                client = await self.gateway.async_get_client()
+                params = await client.request(
+                    lamp.unicast, msg.lightness_range_get(), Opcode.LIGHTNESS_RANGE_STATUS
+                )
+                minimum, maximum = msg.parse_lightness_range(params)
+                profile = profile.with_brightness_range(minimum, maximum)
             setup_version = SETUP_VERSION
         except (GatewayError, MeshError) as err:
+            if profile.brightness_only:
+                await self._async_forget(lamp)
+                raise
             _LOGGER.warning(
                 "Lamp %s added but not configured yet (%s): it will be retried automatically",
                 address,
                 err,
             )
         return ProvisionedLamp(
-            address, lamp.unicast, lamp.element_count, result.device_key, setup_version
+            address, lamp.unicast, lamp.element_count, result.device_key, setup_version, profile
         )
 
-    async def _async_check_supported(self, lamp: Lamp, profile: LampProfile) -> None:
+    async def _async_check_supported(self, lamp: Lamp) -> LampProfile:
         client = await self.gateway.async_get_client()
         composition = await get_composition(client, lamp.unicast)
+        profile = profile_for_composition(composition)
         if missing := profile.missing_models(composition):
             raise UnsupportedDeviceError(
                 f"unsupported device (company {composition.company_id:#06x}, product "
                 f"{composition.product_id:#06x}): missing {', '.join(missing)}"
             )
+        return profile
 
     async def _async_forget(self, lamp: Lamp) -> None:
         """Reset a lamp that will not be kept, so that it can be used elsewhere."""

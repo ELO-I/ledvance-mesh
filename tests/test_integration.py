@@ -18,7 +18,7 @@ from custom_components.ledvance_mesh.mesh.messages import Opcode
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from tests.fake_lamp import DEVICE_KEY, KEYS, FakeLamp
+from tests.fake_lamp import DEVICE_KEY, KEYS, WHITE_COMPOSITION, FakeLamp
 
 FLOW = "custom_components.ledvance_mesh.config_flow"
 COORDINATOR = "custom_components.ledvance_mesh.coordinator"
@@ -223,5 +223,59 @@ async def test_unsupported_device_is_refused_and_reset(hass: HomeAssistant) -> N
         result = await _finish_progress(hass, result)
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "provisioning_failed"
     assert "unsupported device" in result["description_placeholders"]["error"]
+    assert Opcode.CONFIG_NODE_RESET in [opcode for opcode, _ in lamp.received]
+    assert len(entry.subentries) == 1
+
+
+@pytest.mark.parametrize(
+    ("product_id", "limit", "expected_max"), [(0x3333, None, 1000), (0x0006, 50, 50)]
+)
+async def test_white_lamp_pairing_restores_profile_and_controls_brightness(
+    hass: HomeAssistant, product_id: int, limit: int | None, expected_max: int
+) -> None:
+    entry = _entry(setup_version=2)
+    lamp = await _setup(hass, entry)
+    lamp.composition = WHITE_COMPOSITION[:2] + struct.pack("<H", product_id) + WHITE_COMPOSITION[4:]
+    lamp.lightness_range = (1, 1000)
+    lamp.lightness_limit = limit
+    lamp.lightness = expected_max // 2
+    lamp.on = True
+    flows = hass.config_entries.subentries
+    with patch(f"{FLOW}.bluetooth.async_discovered_service_info", return_value=_advertising(NEW)):
+        result = await flows.async_init((entry.entry_id, "light"), context={"source": "user"})
+        result = await flows.async_configure(result["flow_id"], {"address": NEW, "name": "White"})
+        result = await _finish_progress(hass, result)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    white = next(s for s in entry.subentries.values() if s.title == "White")
+    assert white.data["profile"] == "ledvance_filament_white"
+    assert white.data["max_brightness"] == expected_max
+    assert entry.runtime_data.lamps[white.subentry_id].profile.max_brightness == expected_max
+    state = hass.states.get("light.white")
+    assert state.attributes["supported_color_modes"] == ["brightness"]
+    assert state.attributes["color_mode"] == "brightness"
+    assert state.attributes["brightness"] == 128
+    await hass.services.async_call(
+        "light", "turn_on", {"entity_id": "light.white", "brightness": 255}, blocking=True
+    )
+    assert lamp.lightness == expected_max
+    await hass.services.async_call("light", "turn_off", {"entity_id": "light.white"}, blocking=True)
+    assert not lamp.on
+    await hass.services.async_call("light", "turn_on", {"entity_id": "light.white"}, blocking=True)
+    assert lamp.on
+
+
+async def test_white_lamp_with_invalid_range_is_refused_and_reset(hass: HomeAssistant) -> None:
+    entry = _entry(setup_version=2)
+    lamp = await _setup(hass, entry)
+    lamp.composition = WHITE_COMPOSITION
+    lamp.lightness_range = (0, 0)
+    flows = hass.config_entries.subentries
+    with patch(f"{FLOW}.bluetooth.async_discovered_service_info", return_value=_advertising(NEW)):
+        result = await flows.async_init((entry.entry_id, "light"), context={"source": "user"})
+        result = await flows.async_configure(result["flow_id"], {"address": NEW, "name": "White"})
+        result = await _finish_progress(hass, result)
+    assert result["type"] is FlowResultType.ABORT
+    assert "invalid Lightness Range Status" in result["description_placeholders"]["error"]
     assert Opcode.CONFIG_NODE_RESET in [opcode for opcode, _ in lamp.received]
     assert len(entry.subentries) == 1

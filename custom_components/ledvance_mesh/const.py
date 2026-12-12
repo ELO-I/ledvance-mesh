@@ -20,6 +20,9 @@ CONF_DEVICE_KEY = "device_key"
 # Version of the configuration applied to the lamp (see `lamp.SETUP_VERSION`); a lamp lagging
 # behind is configured again as soon as it is reachable.
 CONF_SETUP_VERSION = "setup_version"
+CONF_PROFILE = "profile"
+CONF_MIN_BRIGHTNESS = "min_brightness"
+CONF_MAX_BRIGHTNESS = "max_brightness"
 
 # Address plan: 0x0001 for Home Assistant, then lamps from 0x0010.
 LOCAL_ADDRESS = 0x0001

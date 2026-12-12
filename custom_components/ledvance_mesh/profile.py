@@ -7,9 +7,9 @@ and white temperature need a conversion.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from .mesh import CompositionData
+from .mesh import CompositionData, MeshError
 from .mesh.messages import Model
 
 _HA_MAX_BRIGHTNESS = 255
@@ -30,6 +30,8 @@ class LampProfile:
     publications: tuple[tuple[int, Model], ...]
     # Among them, the one that also publishes at a regular interval (the lamp's heartbeat).
     heartbeat: tuple[int, Model]
+    brightness_only: bool = False
+    brightness_limit: int | None = None
 
     def brightness_to_wire(self, brightness: int) -> int:
         """Convert a Home Assistant brightness (1-255) to the bulb value."""
@@ -44,6 +46,14 @@ class LampProfile:
     def clamp_kelvin(self, kelvin: int) -> int:
         """Bring a white temperature back into the bulb range."""
         return max(self.min_kelvin, min(self.max_kelvin, kelvin))
+
+    def with_brightness_range(self, minimum: int, maximum: int) -> LampProfile:
+        """Use the reported range, subject to any known device limit."""
+        if self.brightness_limit is not None:
+            maximum = min(maximum, self.brightness_limit)
+        if minimum < 1 or maximum < minimum:
+            raise MeshError("Lamp brightness range exceeds the supported limit")
+        return replace(self, min_brightness=minimum, max_brightness=maximum)
 
     def missing_models(self, composition: CompositionData) -> list[str]:
         """Models this profile needs that the device does not implement (empty: supported)."""
@@ -79,3 +89,30 @@ SYLVANIA_SMART_PLUS_COLOR = LampProfile(
     ),
     heartbeat=(0, Model.LIGHTNESS_SERVER),
 )
+
+LEDVANCE_SMART_PLUS_WHITE = LampProfile(
+    model="SMART+ Bluetooth Filament White",
+    min_brightness=1,
+    max_brightness=65535,
+    min_kelvin=2700,
+    max_kelvin=2700,
+    bindings=((0, Model.ONOFF_SERVER), (0, Model.LIGHTNESS_SERVER)),
+    publications=((0, Model.LIGHTNESS_SERVER),),
+    heartbeat=(0, Model.LIGHTNESS_SERVER),
+    brightness_only=True,
+)
+LEDVANCE_SMART_PLUS_WHITE_0006 = replace(LEDVANCE_SMART_PLUS_WHITE, brightness_limit=50)
+
+
+def profile_for_composition(composition: CompositionData) -> LampProfile:
+    """Choose a profile before validating its required models."""
+    if (
+        composition.company_id == 0x052E
+        and composition.product_id in (0x0006, 0x3333)
+        and not composition.has_model(0, Model.CTL_SERVER)
+        and not composition.has_model(0, Model.HSL_SERVER)
+    ):
+        if composition.product_id == 0x0006:
+            return LEDVANCE_SMART_PLUS_WHITE_0006
+        return LEDVANCE_SMART_PLUS_WHITE
+    return SYLVANIA_SMART_PLUS_COLOR

@@ -3,9 +3,9 @@
 Local control of **Ledvance / Sylvania SMART+ Bluetooth Mesh** bulbs from Home Assistant, over
 Bluetooth: no cloud, no SMART+ app, no extra hub.
 
-Each bulb becomes a `light` entity with on/off, brightness, colour (hue/saturation), tunable white
-and transitions. Bulbs publish their state themselves, so changes show up in Home Assistant right
-away, and a bulb switched off at the wall becomes `unavailable`.
+Each bulb becomes a `light` entity with on/off, brightness and transitions. Colour bulbs also
+offer colour (hue/saturation) and tunable white. Bulbs publish their state themselves, so changes
+show up in Home Assistant right away, and a bulb switched off at the wall becomes `unavailable`.
 
 ## Supported devices
 
@@ -13,7 +13,8 @@ away, and a bulb switched off at the wall becomes `unavailable`.
 |---|---|
 | Sylvania SMART+ Bluetooth Full Color A19, model `60A19CBLE` (sold at Dollarama, Canada) | Tested (5 bulbs) |
 | Other Ledvance / Sylvania SMART+ **Bluetooth Mesh** colour bulbs | Untested, may work |
-| SMART+ white-only or tunable-white-only bulbs | Not supported yet |
+| Ledvance SMART+ Bluetooth Filament E27 white 6 W (`4058075617827`) | Pairing and dimming tested on one bulb |
+| Other SMART+ white-only or tunable-white-only bulbs | Not supported yet |
 | SMART+ WiFi or Zigbee products | Not supported (different protocols) |
 
 When a lamp is added, the integration reads the mesh models it implements. A device that lacks
@@ -54,9 +55,10 @@ owner.
 
 ### Restart event
 
-When a bulb restarts (power cut then restored, even briefly), the integration fires a
+When a colour bulb restarts (power cut then restored, even briefly), the integration fires a
 `ledvance_mesh_lamp_restarted` event with `entity_id` and `subentry_id`. It lets a wall switch be
-used as a toggle: a quick off/on at the switch triggers an automation.
+used as a toggle: a quick off/on at the switch triggers an automation. Restart detection is not
+available for white-only bulbs.
 
 ```yaml
 triggers:
@@ -91,7 +93,9 @@ temperature).
   full on real bulbs (it takes 96 hours per phase).
 - **Brightness and colour units** are those of the tested bulbs (lightness 1-50, hue in degrees,
   saturation in percent), not the standard 16-bit scales. Bulbs using standard scales would need
-  another profile (`profile.py`).
+  another profile (`profile.py`). The experimental white filament profile reads its brightness
+  range from the bulb. Product `0x0006` is limited to 50 because a reported maximum of 100
+  did not work on one bulb. Re-pair an already added bulb to apply this correction.
 - **White range** is 2700-6500 K: the tested bulbs report 1000-12000 K, but their output no longer
   changes below 2700 K.
 - **Topology**: a single proxy bulb is used at a time; a bulb out of range of every other bulb and

@@ -1,8 +1,9 @@
-"""Bluetooth gateway: keeps a connection open with a proxy node of the network.
+"""Bluetooth gateway: keeps a connection open with one or more proxy nodes of the network.
 
 The connection is permanent: the states published by the lamps arrive through it. When it drops,
-it is reopened towards the best received lamp. All connections go through the Home Assistant
-Bluetooth stack, so the server adapter and ESPHome Bluetooth proxies both work.
+it is reopened towards the best received lamp. Lamps that cannot be reached through the mesh get
+a direct link of their own, kept open next to the first one. All connections go through the Home
+Assistant Bluetooth stack, so the server adapter and ESPHome Bluetooth proxies both work.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from homeassistant.exceptions import HomeAssistantError
 from .const import ADVERTISEMENT_MAX_AGE
 from .mesh import (
     AccessMessage,
+    BearerGroup,
     GattBearer,
     GattService,
     MeshClient,
@@ -67,9 +69,10 @@ class MeshGateway:
         self._node_addresses: dict[int, str] = {}  # mesh address -> Bluetooth address
         self._lock = asyncio.Lock()
         self._disconnected = asyncio.Event()
-        self._ble_client: BleakClient | None = None
+        self._links: dict[str, tuple[BleakClient, GattBearer]] = {}  # per Bluetooth address
+        self._bearers = BearerGroup()
         self._client: MeshClient | None = None
-        self._proxy_address: str | None = None
+        self._direct: set[int] = set()  # nodes only reachable through a link of their own
 
     def register_node(self, unicast: int, address: str, device_key: bytes) -> None:
         """Declare a lamp of the network (proxy candidate, whose device key is known)."""
@@ -79,17 +82,18 @@ class MeshGateway:
     def unregister_node(self, unicast: int, element_count: int) -> None:
         """Forget a lamp removed from the network."""
         self._node_addresses.pop(unicast, None)
+        self._direct.discard(unicast)
         self._network.forget_node(unicast, element_count)
 
     @property
     def connected(self) -> bool:
-        """True if a proxy connection is open."""
-        return self._ble_client is not None and self._ble_client.is_connected
+        """True if at least one proxy connection is open."""
+        return bool(self.linked_addresses)
 
     @property
-    def proxy_address(self) -> str | None:
-        """Bluetooth address of the proxy lamp, if the connection is open."""
-        return self._proxy_address if self.connected else None
+    def linked_addresses(self) -> list[str]:
+        """Bluetooth addresses of the lamps a connection is open with."""
+        return [address for address, (client, _) in self._links.items() if client.is_connected]
 
     async def async_run(self) -> None:
         """Keep the connection open, forever (background task)."""
@@ -105,22 +109,46 @@ class MeshGateway:
             delay = _RECONNECT_DELAY_MIN
             await self._disconnected.wait()
 
-    async def async_get_client(self) -> MeshClient:
-        """Return the mesh client, connecting to the best received lamp if needed."""
+    async def async_get_client(self, unicast: int | None = None) -> MeshClient:
+        """Return the mesh client, connecting to the best received lamp if needed.
+
+        `unicast`: the lamp to talk to; its direct link is reopened first if it needs one.
+        """
+        if unicast in self._direct:
+            try:
+                await self.async_link(unicast)
+            except GatewayError as err:
+                _LOGGER.debug("%s", err)
+        if self._client is not None and self.connected:
+            return self._client
         async with self._lock:
             if self._client is not None and self.connected:
                 return self._client
             await self._async_close()
             for address in self._candidate_addresses():
                 try:
-                    client = await self._async_open_proxy(address)
+                    client = await self._async_open_link(address)
                 except (BleakError, TimeoutError, OSError, MeshError, GatewayError) as err:
                     _LOGGER.debug("cannot connect to %s: %s", address, err)
-                    await self._async_close()
                     continue
                 self._on_connected()
                 return client
         raise GatewayError("no lamp of the network is reachable over Bluetooth")
+
+    async def async_link(self, unicast: int) -> bool:
+        """Open a direct link with a lamp the mesh does not reach; False if already open."""
+        async with self._lock:
+            address = self._node_addresses.get(unicast)
+            if address in self.linked_addresses:
+                return False
+            if address is None or not self._heard_recently(address):
+                raise GatewayError(f"lamp {unicast:#06x} is out of Bluetooth range")
+            try:
+                await self._async_open_link(address)
+            except (BleakError, TimeoutError, OSError, MeshError) as err:
+                raise GatewayError(f"no direct link with {address}: {err}") from err
+            self._direct.add(unicast)
+            return True
 
     async def async_stop(self) -> None:
         """Release the Bluetooth connection."""
@@ -143,18 +171,32 @@ class MeshGateway:
 
     # --- Connections ------------------------------------------------------------------------
 
-    async def _async_open_proxy(self, address: str) -> MeshClient:
-        self._ble_client = await self._async_connect(address)
-        bearer = GattBearer(self._ble_client, GattService.PROXY)
-        await bearer.start()
-        self._client = MeshClient(
-            bearer, self._network, on_message=self._on_message, on_beacon=self._on_beacon
-        )
-        await self._client.start()
-        self._proxy_address = address
-        self._disconnected.clear()
+    async def _async_open_link(self, address: str) -> MeshClient:
+        """Connect to a lamp and add this link to those of the mesh client."""
+        ble_client = await self._async_connect(address)
+        bearer = GattBearer(ble_client, GattService.PROXY)
+        try:
+            await bearer.start()
+            if self._client is None:
+                self._client = MeshClient(
+                    self._bearers,
+                    self._network,
+                    on_message=self._on_message,
+                    on_beacon=self._on_beacon,
+                )
+            client = self._client
+            self._bearers.add(bearer)
+            self._links[address] = (ble_client, bearer)
+            self._disconnected.clear()
+            await client.start(bearer)
+            if address not in self.linked_addresses:
+                raise GatewayError(f"connection to {address} lost")
+        except BaseException:
+            self._forget_link(address)
+            await self._async_disconnect(ble_client)
+            raise
         _LOGGER.info("Connected to the mesh network through lamp %s", address)
-        return self._client
+        return client
 
     async def _async_connect(self, address: str) -> BleakClient:
         """Open a GATT connection through the Home Assistant Bluetooth stack."""
@@ -177,20 +219,24 @@ class MeshGateway:
         )
 
     def _on_ble_disconnected(self, ble_client: BleakClient) -> None:
-        if ble_client is self._ble_client:
-            _LOGGER.info("Connection to the mesh network lost")
-            self._forget_connection()
+        for address, (client, _bearer) in list(self._links.items()):
+            if client is ble_client:
+                _LOGGER.info("Connection to the mesh network through lamp %s lost", address)
+                self._forget_link(address)
 
-    def _forget_connection(self) -> None:
-        if self._client is not None:
-            self._client.close()
-        self._ble_client = self._client = None
-        self._disconnected.set()
+    def _forget_link(self, address: str) -> None:
+        """Stop using a link; without any link left, the mesh client is closed."""
+        if (link := self._links.pop(address, None)) is not None:
+            self._bearers.remove(link[1])
+        if not self._links:
+            if self._client is not None:
+                self._client.close()
+            self._client = None
+            self._disconnected.set()
 
     async def _async_close(self) -> None:
-        ble_client = self._ble_client
-        self._forget_connection()
-        if ble_client is not None:
+        for address, (ble_client, _bearer) in list(self._links.items()):
+            self._forget_link(address)
             await self._async_disconnect(ble_client)
 
     @staticmethod
@@ -211,3 +257,7 @@ class MeshGateway:
                 rssi = info.rssi if info.rssi is not None else _UNKNOWN_RSSI
                 visible.append((recent, rssi, address))
         return [address for _recent, _rssi, address in sorted(visible, reverse=True)]
+
+    def _heard_recently(self, address: str) -> bool:
+        info = bluetooth.async_last_service_info(self._hass, address, connectable=True)
+        return info is not None and monotonic_time_coarse() - info.time <= ADVERTISEMENT_MAX_AGE

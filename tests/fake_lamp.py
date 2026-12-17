@@ -55,6 +55,7 @@ class FakeLamp:
         self.lightness = 50  # 1-50
         self.hue, self.saturation, self.temperature = 0, 0, 2700
         self.online = True
+        self.linkable = False  # reachable through a direct link while not online
         self.composition = SYLVANIA_COMPOSITION
         self.element_count = 4
         self.received: list[tuple[int, bytes]] = []

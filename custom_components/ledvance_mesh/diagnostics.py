@@ -22,7 +22,7 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry": async_redact_data(dict(entry.data), _REDACTED_KEYS),
         "network": {
-            "proxy": coordinator.gateway.proxy_address,
+            "proxies": coordinator.gateway.linked_addresses,
             "iv_index": iv.index,
             "iv_update_in_progress": iv.update_in_progress,
             "iv_announced_by_network": str(coordinator.iv_update.proxy_iv),

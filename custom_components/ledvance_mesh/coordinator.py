@@ -8,7 +8,7 @@ only happens when connecting to the network, when a lamp comes back, or on reque
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
@@ -44,6 +44,7 @@ from .lamp import SETUP_VERSION, Lamp, LampColorMode, LampCommand, LampState
 from .mesh import (
     AccessMessage,
     GattService,
+    MeshClient,
     MeshError,
     MeshNetwork,
     MeshTimeoutError,
@@ -125,10 +126,14 @@ def lamp_from_subentry(data: Mapping[str, Any]) -> Lamp:
     return Lamp(data[CONF_UNICAST], data[CONF_ELEMENT_COUNT], profile)
 
 
-def lamp_signature(entry: ConfigEntry) -> dict[str, tuple[str, int]]:
+def lamp_signature(entry: ConfigEntry) -> dict[str, tuple[str, int, str]]:
     """What, in the subentries, requires reloading the entry when it changes."""
     return {
-        subentry_id: (subentry.title, subentry.data[CONF_UNICAST])
+        subentry_id: (
+            subentry.title,
+            subentry.data[CONF_UNICAST],
+            subentry.data.get(CONF_PROFILE, ASSUMED_PROFILE.key),
+        )
         for subentry_id, subentry in entry.subentries.items()
     }
 
@@ -226,6 +231,22 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
 
     # --- Reading and commands --------------------------------------------------------------
 
+    async def _async_with_lamp[T](
+        self, unicast: int, action: Callable[[MeshClient], Awaitable[T]]
+    ) -> T:
+        """Run `action`; if the mesh does not reach the lamp, once more over a direct link."""
+        client = await self.gateway.async_get_client(unicast)
+        try:
+            return await action(client)
+        except MeshTimeoutError:
+            try:
+                if not await self.gateway.async_link(unicast):
+                    raise  # the link was already direct
+            except GatewayError as err:
+                _LOGGER.debug("%s", err)
+                raise MeshTimeoutError(f"node {unicast:#06x} does not answer") from err
+        return await action(await self.gateway.async_get_client(unicast))
+
     async def _async_update_data(self) -> dict[str, LampState | None]:
         """Refresh on request: full read of every lamp."""
         await self.async_read_all()
@@ -244,10 +265,17 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
         )
         async with self._locks[subentry_id]:
             try:
-                client = await self.gateway.async_get_client()
-                state = await lamp.read(
-                    client, self._color_mode(subentry_id), attempts=attempts, timeout=timeout
-                )
+
+                def read(client: MeshClient) -> Awaitable[LampState]:
+                    return lamp.read(
+                        client, self._color_mode(subentry_id), attempts=attempts, timeout=timeout
+                    )
+
+                if probe:
+                    # Its advertisements stopped: do not insist with a direct link.
+                    state = await read(await self.gateway.async_get_client())
+                else:
+                    state = await self._async_with_lamp(lamp.unicast, read)
             except (GatewayError, MeshError) as err:
                 _LOGGER.debug("lamp %#06x does not answer: %s", lamp.unicast, err)
                 return None
@@ -257,18 +285,21 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
     async def async_apply(self, subentry_id: str, command: LampCommand) -> None:
         """Send a command to a lamp and publish the resulting state."""
         lamp = self.lamps[subentry_id]
+
+        async def apply(client: MeshClient) -> LampState:
+            current = self.data.get(subentry_id) or await lamp.read(
+                client, self._color_mode(subentry_id)
+            )
+            self._last_command[subentry_id] = time.monotonic()
+            try:
+                return await lamp.apply(client, command, current)
+            finally:
+                # The lamp publishes its new state right after: this is not a restart.
+                self._last_command[subentry_id] = time.monotonic()
+
         try:
             async with self._locks[subentry_id]:
-                client = await self.gateway.async_get_client()
-                current = self.data.get(subentry_id) or await lamp.read(
-                    client, self._color_mode(subentry_id)
-                )
-                self._last_command[subentry_id] = time.monotonic()
-                try:
-                    state = await lamp.apply(client, command, current)
-                finally:
-                    # The lamp publishes its new state right after: this is not a restart.
-                    self._last_command[subentry_id] = time.monotonic()
+                state = await self._async_with_lamp(lamp.unicast, apply)
         except (GatewayError, MeshError) as err:
             if isinstance(err, MeshTimeoutError):
                 self._publish(subentry_id, None)  # it answered none of the attempts
@@ -398,11 +429,11 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
             return
         self._checking_presence = True
         try:
-            proxy = self.gateway.proxy_address
+            proxies = self.gateway.linked_addresses
             for subentry_id in self.lamps:
                 if self.data.get(subentry_id) is None:
                     continue
-                is_proxy = self._bluetooth_addresses[subentry_id] == proxy
+                is_proxy = self._bluetooth_addresses[subentry_id] in proxies
                 if is_proxy:
                     self.presence.advertisements_stopped(subentry_id)
                 verdict = self.presence.assess(subentry_id, is_proxy=is_proxy)
@@ -439,32 +470,43 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
                 await self._async_configure(subentry_id)
 
     async def _async_configure(self, subentry_id: str) -> None:
-        """Apply the current configuration to a lamp lagging behind."""
+        """Apply the current configuration to a lamp lagging behind.
+
+        A lamp whose kind could not be read while pairing is identified first.
+        """
+        entry = self.config_entry
+        subentry = entry.subentries[subentry_id]
         lamp = self.lamps[subentry_id]
+        changes: dict[str, Any] = {CONF_SETUP_VERSION: SETUP_VERSION}
         try:
             async with self._locks[subentry_id]:
+                if CONF_PRODUCT not in subentry.data:
+                    profile, product = await self._async_identify(lamp.unicast)
+                    lamp = Lamp(lamp.unicast, lamp.element_count, profile)
+                    changes |= {CONF_PROFILE: profile.key, CONF_PRODUCT: product}
                 await self._async_configure_lamp(lamp)
-        except (GatewayError, MeshError) as err:
+        except (GatewayError, MeshError, UnsupportedDeviceError) as err:
             self._configure_backoff.failed(subentry_id)
             _LOGGER.debug("configuration of %#06x postponed: %s", lamp.unicast, err)
             return
         self._configure_backoff.succeeded(subentry_id)
-        entry = self.config_entry
-        subentry = entry.subentries[subentry_id]
+        # A different profile reloads the entry: the entity does not have the same features.
         self.hass.config_entries.async_update_subentry(
-            entry, subentry, data={**subentry.data, CONF_SETUP_VERSION: SETUP_VERSION}
+            entry, subentry, data={**subentry.data, **changes}
         )
         _LOGGER.info("Lamp %s configured (version %d)", subentry.title, SETUP_VERSION)
         if self.data.get(subentry_id) is None:
             self._recover(subentry_id)
 
     async def _async_configure_lamp(self, lamp: Lamp) -> None:
-        client = await self.gateway.async_get_client()
-        await lamp.configure(
-            client,
-            self.network.keys,
-            publish_address=STATUS_GROUP_ADDRESS,
-            heartbeat=HEARTBEAT_INTERVAL,
+        await self._async_with_lamp(
+            lamp.unicast,
+            lambda client: lamp.configure(
+                client,
+                self.network.keys,
+                publish_address=STATUS_GROUP_ADDRESS,
+                heartbeat=HEARTBEAT_INTERVAL,
+            ),
         )
 
     # --- Adding and removing lamps ---------------------------------------------------------
@@ -489,7 +531,7 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
             await self._async_forget(unicast, element_count)
             raise
         except (GatewayError, MeshError) as err:
-            # Composition not readable now: assume a supported lamp, configured later.
+            # Composition not readable now: it is read again before configuring the lamp later.
             _LOGGER.debug("composition of %s not read: %s", address, err)
         lamp = Lamp(unicast, element_count, profile)
         setup_version = 0
@@ -508,8 +550,9 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
 
     async def _async_identify(self, unicast: int) -> tuple[LampProfile, str]:
         """Profile and "company:product" of a node, from its composition data."""
-        client = await self.gateway.async_get_client()
-        composition = await get_composition(client, unicast)
+        composition = await self._async_with_lamp(
+            unicast, lambda client: get_composition(client, unicast)
+        )
         _LOGGER.debug("composition of %#06x: %s", unicast, composition)
         profile = select_profile(composition)
         if profile is None:
@@ -523,7 +566,7 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
     async def _async_forget(self, unicast: int, element_count: int) -> None:
         """Reset a lamp that will not be kept, so that it can be used elsewhere."""
         try:
-            await reset_node(await self.gateway.async_get_client(), unicast)
+            await self._async_with_lamp(unicast, lambda client: reset_node(client, unicast))
         except (GatewayError, MeshError) as err:
             _LOGGER.warning("Lamp %#06x could not be reset (%s)", unicast, err)
         finally:
@@ -537,7 +580,8 @@ class LedvanceMeshCoordinator(DataUpdateCoordinator[dict[str, LampState | None]]
         lamp = self.lamps[subentry_id]
         try:
             async with self._locks[subentry_id]:
-                client = await self.gateway.async_get_client()
-                await reset_node(client, lamp.unicast)
+                await self._async_with_lamp(
+                    lamp.unicast, lambda client: reset_node(client, lamp.unicast)
+                )
         finally:
             self.gateway.unregister_node(lamp.unicast, lamp.element_count)

@@ -13,6 +13,7 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from custom_components.ledvance_mesh.const import DOMAIN, STATUS_GROUP_ADDRESS
+from custom_components.ledvance_mesh.gateway import GatewayError
 from custom_components.ledvance_mesh.mesh import MeshClient, ProvisioningResult
 from custom_components.ledvance_mesh.mesh.messages import Opcode
 from homeassistant.config_entries import ConfigSubentryData
@@ -38,7 +39,7 @@ class FakeGateway:
         self.bearer = self.lamp.bearer()
         self._client: MeshClient | None = None
         self.connected = False
-        self.proxy_address = MAC
+        self.linked_addresses = [MAC]
         type(self).instance = self
 
     def register_node(self, unicast, address, device_key) -> None:
@@ -50,12 +51,20 @@ class FakeGateway:
     async def async_run(self) -> None:
         await self.async_get_client()
 
-    async def async_get_client(self) -> MeshClient:
+    async def async_get_client(self, unicast=None) -> MeshClient:
         if self._client is None:
             self._client = MeshClient(self.bearer, self._network, on_message=self._on_message)
             self.connected = True
             self._on_connected()
         return self._client
+
+    async def async_link(self, unicast) -> bool:
+        if self.lamp.online:
+            return False
+        if not self.lamp.linkable:
+            raise GatewayError("out of range")
+        self.lamp.online = True  # it only answers once it has a link of its own
+        return True
 
     async def async_stop(self) -> None:
         self.connected = False
@@ -136,7 +145,7 @@ async def test_silent_lamp_becomes_unavailable_and_comes_back(hass: HomeAssistan
     await _setup(hass, _entry(setup_version=2))
     coordinator = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
     subentry_id = next(iter(coordinator.lamps))
-    FakeGateway.instance.proxy_address = None  # another lamp is the proxy
+    FakeGateway.instance.linked_addresses = []  # another lamp is the proxy
     coordinator.presence._last_message[subentry_id] -= 1000  # no news for a long time
     await coordinator._async_check_presence(None)
     assert hass.states.get(ENTITY).state == "unavailable"
@@ -259,3 +268,46 @@ async def test_dimmable_lamp_is_added_as_a_brightness_only_light(hass: HomeAssis
     assert lamp.on and lamp.lightness == 25
     assert state.state == "on" and state.attributes["brightness"] == 128
     assert state.attributes["color_mode"] == "brightness"
+
+
+async def _add_dimmable_lamp(hass: HomeAssistant, *, linkable: bool) -> MockConfigEntry:
+    """Add a dimmable lamp the mesh does not reach right after its pairing."""
+    FakeGateway.lamp = FakeLamp.ledvance_dim()
+    FakeGateway.lamp.online, FakeGateway.lamp.linkable = False, linkable
+    entry = _entry(with_lamp=False)
+    await _setup(hass, entry)
+    flows = hass.config_entries.subentries
+    with (
+        patch(f"{FLOW}.bluetooth.async_discovered_service_info", return_value=_advertising(NEW)),
+        patch.object(MeshClient.request, "__kwdefaults__", _IMPATIENT),
+    ):
+        result = await flows.async_init((entry.entry_id, "light"), context={"source": "user"})
+        result = await flows.async_configure(result["flow_id"], {"address": NEW, "name": "Desk"})
+        result = await _finish_progress(hass, result)
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done(wait_background_tasks=True)
+    return entry
+
+
+_IMPATIENT = {"use_device_key": False, "timeout": 0.01, "attempts": 1}
+
+
+async def test_lamp_out_of_mesh_reach_is_added_through_a_direct_link(hass: HomeAssistant) -> None:
+    entry = await _add_dimmable_lamp(hass, linkable=True)
+    data = next(iter(entry.subentries.values())).data
+    assert data["profile"] == "dimmable" and data["setup_version"] == 2
+
+
+async def test_lamp_not_identified_while_pairing_is_identified_later(hass: HomeAssistant) -> None:
+    entry = await _add_dimmable_lamp(hass, linkable=False)
+    data = next(iter(entry.subentries.values())).data
+    assert "product" not in data and data["setup_version"] == 0
+
+    FakeGateway.lamp.online = True
+    await entry.runtime_data._async_maintain(None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    data = next(iter(entry.subentries.values())).data
+    assert data["profile"] == "dimmable" and data["setup_version"] == 2
+    assert data["product"] == "052e:3333"
+    # The entry was reloaded: the light lost the colour features it was created with.
+    assert hass.states.get("light.desk").attributes["supported_color_modes"] == ["brightness"]

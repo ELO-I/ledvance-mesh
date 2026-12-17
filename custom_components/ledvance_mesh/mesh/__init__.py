@@ -4,7 +4,7 @@ This package does not depend on Home Assistant: it can be tested and reused on i
 """
 
 from .beacon import SecureNetworkBeacon
-from .bearer import Bearer, GattBearer, GattService
+from .bearer import Bearer, BearerGroup, GattBearer, GattService
 from .client import AccessMessage, MeshClient
 from .configuration import add_app_key, bind_model, get_composition, reset_node, set_publication
 from .errors import (
@@ -23,6 +23,7 @@ from .state import MeshNetwork, SequenceSource
 __all__ = [
     "AccessMessage",
     "Bearer",
+    "BearerGroup",
     "CompositionData",
     "ConfigurationError",
     "GattBearer",

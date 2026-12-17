@@ -79,13 +79,16 @@ class MeshClient:
         self._tid = os.urandom(1)[0]
         bearer.set_receiver(self._on_pdu)
 
-    async def start(self) -> None:
-        """Configure the proxy so that it forwards all network traffic to us."""
+    async def start(self, bearer: Bearer | None = None) -> None:
+        """Configure the proxy so that it forwards all network traffic to us.
+
+        `bearer`: the link to configure, when the client uses a group of them.
+        """
         network = self._network
         pdu = encode_set_blacklist_filter(
             network.keys, network.iv.tx_index, src=network.address, seq=network.sequence.next()
         )
-        await self._bearer.send(ProxyPduType.CONFIGURATION, pdu)
+        await (bearer or self._bearer).send(ProxyPduType.CONFIGURATION, pdu)
 
     def close(self) -> None:
         """Cancel pending timers (to be called when the connection is dropped)."""

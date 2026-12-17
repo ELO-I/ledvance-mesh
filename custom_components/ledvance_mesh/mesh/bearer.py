@@ -8,6 +8,7 @@ from enum import Enum
 import logging
 from typing import Any, Protocol
 
+from .errors import MeshError
 from .proxy import ProxyPduAssembler, ProxyPduType, split_proxy_pdu
 
 _LOGGER = logging.getLogger(__name__)
@@ -112,3 +113,44 @@ class GattBearer:
             return
         if complete is not None and self._receiver is not None:
             self._receiver(*complete)
+
+
+class BearerGroup:
+    """Several links to the same network used as one: sends on all of them, receives from any.
+
+    Nodes drop the copies of a PDU they already know, and so does the client.
+    """
+
+    def __init__(self) -> None:
+        self._bearers: list[Bearer] = []
+        self._receiver: PduReceiver | None = None
+
+    def set_receiver(self, receiver: PduReceiver) -> None:
+        """Register the function called for each received proxy PDU."""
+        self._receiver = receiver
+        for bearer in self._bearers:
+            bearer.set_receiver(receiver)
+
+    def add(self, bearer: Bearer) -> None:
+        """Use one more link."""
+        if self._receiver is not None:
+            bearer.set_receiver(self._receiver)
+        self._bearers.append(bearer)
+
+    def remove(self, bearer: Bearer) -> None:
+        """Stop using a link."""
+        if bearer in self._bearers:
+            self._bearers.remove(bearer)
+
+    async def send(self, pdu_type: ProxyPduType, payload: bytes) -> None:
+        """Send a proxy PDU on every link; fails only if no link could send it."""
+        if not self._bearers:
+            raise MeshError("no open link with the network")
+        results = await asyncio.gather(
+            *(bearer.send(pdu_type, payload) for bearer in self._bearers), return_exceptions=True
+        )
+        errors = [result for result in results if isinstance(result, BaseException)]
+        for error in errors:
+            _LOGGER.debug("PDU not sent on one link: %s", error)
+        if len(errors) == len(results):
+            raise errors[0]

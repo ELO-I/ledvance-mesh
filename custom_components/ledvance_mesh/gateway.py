@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import logging
+from typing import cast
 
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
@@ -167,6 +168,8 @@ class MeshGateway:
                 self._network.keys.net_key, self._network.iv, allocate_address
             )
         finally:
+            # The lamp exposes another service from now on.
+            await self._async_clear_cache(ble_client)
             await self._async_disconnect(ble_client)
 
     # --- Connections ------------------------------------------------------------------------
@@ -193,6 +196,7 @@ class MeshGateway:
                 raise GatewayError(f"connection to {address} lost")
         except BaseException:
             self._forget_link(address)
+            await self._async_clear_cache(ble_client)
             await self._async_disconnect(ble_client)
             raise
         _LOGGER.info("Connected to the mesh network through lamp %s", address)
@@ -215,6 +219,7 @@ class MeshGateway:
             max_attempts=_CONNECT_ATTEMPTS,
             ble_device_callback=current_device,
             # The exposed service changes after provisioning: do not trust the cache.
+            # ESPHome proxies ignore this, hence `_async_clear_cache`.
             use_services_cache=False,
         )
 
@@ -238,6 +243,14 @@ class MeshGateway:
         for address, (ble_client, _bearer) in list(self._links.items()):
             self._forget_link(address)
             await self._async_disconnect(ble_client)
+
+    @staticmethod
+    async def _async_clear_cache(ble_client: BleakClient) -> None:
+        """Forget the services of a lamp, so that the next connection discovers them again."""
+        try:
+            await cast(BleakClientWithServiceCache, ble_client).clear_cache()
+        except (BleakError, TimeoutError, OSError) as err:
+            _LOGGER.debug("services cache not cleared: %s", err)
 
     @staticmethod
     async def _async_disconnect(ble_client: BleakClient) -> None:

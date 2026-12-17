@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from bleak import BleakError
 from bluetooth_data_tools import monotonic_time_coarse
 import pytest
 
@@ -21,6 +22,11 @@ class FakeBleClient:
 
     def __init__(self, address, on_disconnected) -> None:
         self.address, self.is_connected, self._on_disconnected = address, True, on_disconnected
+        self.cache_cleared = False
+
+    async def clear_cache(self) -> bool:
+        self.cache_cleared = self.is_connected
+        return True
 
     async def disconnect(self) -> None:
         if self.is_connected:
@@ -122,3 +128,21 @@ async def test_silent_lamp_gets_no_direct_link(radio) -> None:
     with pytest.raises(GatewayError):
         await radio.gateway.async_link(0x0014)
     assert radio.gateway.linked_addresses == [NEAR]
+
+
+async def test_services_cache_is_cleared_when_it_may_be_stale(radio):
+    """ESPHome proxies always reuse cached services, which change when a lamp is paired."""
+
+    async def stale():
+        raise BleakError("Invalid handle")
+
+    with patch(f"{GATEWAY}.GattBearer", lambda _client, _service: SimpleNamespace(start=stale)):
+        with pytest.raises(BleakError):
+            await radio.gateway.async_provision(FAR, lambda _count: 0x0020)
+        assert radio.clients[FAR].cache_cleared
+        with pytest.raises(GatewayError):
+            await radio.gateway.async_get_client()
+        assert radio.clients[NEAR].cache_cleared
+
+    await radio.gateway.async_get_client()
+    assert not radio.clients[NEAR].cache_cleared

@@ -73,7 +73,8 @@ actions:
 ## How it works
 
 Home Assistant joins the mesh network as a node and keeps a permanent Bluetooth connection with one
-bulb, used as a proxy. Each bulb is configured to publish its state to a group address on every
+bulb, used as a proxy. A bulb that does not answer through the mesh gets a direct connection of its
+own, kept open next to the first one. Each bulb is configured to publish its state to a group address on every
 change, and every 60 seconds as a heartbeat. There is no polling.
 
 Presence of a bulb is tracked from three clues: the proxy connection, its Bluetooth advertisements
@@ -94,8 +95,9 @@ temperature).
   another profile (`profile.py`).
 - **White range** is 2700-6500 K: the tested bulbs report 1000-12000 K, but their output no longer
   changes below 2700 K.
-- **Topology**: a single proxy bulb is used at a time; a bulb out of range of every other bulb and
-  of the adapter is unreachable.
+- **Topology**: a bulb out of range of every other bulb needs its own Bluetooth connection, which
+  uses a connection slot of the adapter or Bluetooth proxy; out of their range too, it is
+  unreachable.
 - **Power-on behaviour** is the bulb's factory setting; it is not configurable here.
 - One mesh network per Home Assistant instance.
 

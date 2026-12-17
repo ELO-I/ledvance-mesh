@@ -1,14 +1,14 @@
 """Gateway: several Bluetooth links used together, with fake BLE clients."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from bleak import BleakError
 from bluetooth_data_tools import monotonic_time_coarse
 import pytest
 
 from custom_components.ledvance_mesh.gateway import GatewayError, MeshGateway
-from custom_components.ledvance_mesh.mesh import MeshNetwork, MeshTimeoutError
+from custom_components.ledvance_mesh.mesh import GattService, MeshNetwork, MeshTimeoutError
 from custom_components.ledvance_mesh.mesh.messages import Opcode, lightness_get
 from tests.fake_lamp import CLIENT_ADDRESS, DEVICE_KEY, KEYS, FakeLamp
 from tests.mesh.fakes import Counter
@@ -130,19 +130,27 @@ async def test_silent_lamp_gets_no_direct_link(radio) -> None:
     assert radio.gateway.linked_addresses == [NEAR]
 
 
-async def test_services_cache_is_cleared_when_it_may_be_stale(radio):
+async def test_stale_services_cache_is_cleared_and_the_connection_retried(radio):
     """ESPHome proxies always reuse cached services, which change when a lamp is paired."""
+    clients = []
 
-    async def stale():
-        raise BleakError("Invalid handle")
+    def bearer(client, _service):
+        async def start():
+            clients.append(client)
+            if len(clients) == 1:
+                raise BleakError("Invalid handle")
 
-    with patch(f"{GATEWAY}.GattBearer", lambda _client, _service: SimpleNamespace(start=stale)):
-        with pytest.raises(BleakError):
-            await radio.gateway.async_provision(FAR, lambda _count: 0x0020)
-        assert radio.clients[FAR].cache_cleared
-        with pytest.raises(GatewayError):
-            await radio.gateway.async_get_client()
-        assert radio.clients[NEAR].cache_cleared
+        return SimpleNamespace(start=start)
 
-    await radio.gateway.async_get_client()
-    assert not radio.clients[NEAR].cache_cleared
+    with patch(f"{GATEWAY}.GattBearer", bearer):
+        await radio.gateway._async_start_bearer(NEAR, GattService.PROXY)
+    stale, fresh = clients
+    assert stale.cache_cleared and not stale.is_connected
+    assert fresh.is_connected and not fresh.cache_cleared
+
+
+async def test_services_cache_is_cleared_after_pairing(radio):
+    with patch(f"{GATEWAY}.Provisioner") as provisioner:
+        provisioner.return_value.provision = AsyncMock()
+        await radio.gateway.async_provision(FAR, lambda _count: 0x0020)
+    assert radio.clients[FAR].cache_cleared and not radio.clients[FAR].is_connected

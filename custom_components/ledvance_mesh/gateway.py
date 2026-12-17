@@ -160,10 +160,8 @@ class MeshGateway:
         self, address: str, allocate_address: Callable[[int], int]
     ) -> ProvisioningResult:
         """Provision the unprovisioned lamp `address` into the network."""
-        ble_client = await self._async_connect(address)
-        bearer = GattBearer(ble_client, GattService.PROVISIONING)
+        ble_client, bearer = await self._async_start_bearer(address, GattService.PROVISIONING)
         try:
-            await bearer.start()
             return await Provisioner(bearer).provision(
                 self._network.keys.net_key, self._network.iv, allocate_address
             )
@@ -176,10 +174,8 @@ class MeshGateway:
 
     async def _async_open_link(self, address: str) -> MeshClient:
         """Connect to a lamp and add this link to those of the mesh client."""
-        ble_client = await self._async_connect(address)
-        bearer = GattBearer(ble_client, GattService.PROXY)
+        ble_client, bearer = await self._async_start_bearer(address, GattService.PROXY)
         try:
-            await bearer.start()
             if self._client is None:
                 self._client = MeshClient(
                     self._bearers,
@@ -196,11 +192,32 @@ class MeshGateway:
                 raise GatewayError(f"connection to {address} lost")
         except BaseException:
             self._forget_link(address)
-            await self._async_clear_cache(ble_client)
             await self._async_disconnect(ble_client)
             raise
         _LOGGER.info("Connected to the mesh network through lamp %s", address)
         return client
+
+    async def _async_start_bearer(
+        self, address: str, service: GattService
+    ) -> tuple[BleakClient, GattBearer]:
+        """Connect to a lamp and enable its notifications.
+
+        Tries again once without the services cache, stale if the lamp was paired or reset.
+        """
+        for retry in (True, False):
+            ble_client = await self._async_connect(address)
+            bearer = GattBearer(ble_client, service)
+            try:
+                await bearer.start()
+            except BaseException as err:
+                await self._async_clear_cache(ble_client)
+                await self._async_disconnect(ble_client)
+                if not retry or not isinstance(err, BleakError):
+                    raise
+                _LOGGER.debug("%s: %s; trying again without services cache", address, err)
+            else:
+                return ble_client, bearer
+        raise AssertionError("unreachable")
 
     async def _async_connect(self, address: str) -> BleakClient:
         """Open a GATT connection through the Home Assistant Bluetooth stack."""
